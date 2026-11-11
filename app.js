@@ -55,13 +55,27 @@ const server = http.createServer(app);
 // browsers, so the previous config silently broke any credentialed request. When no
 // allowlist is configured we stay permissive but drop credentials, which is the only
 // spec-valid form of a wildcard.
+//
+// The production frontend URLs are included unconditionally so a missing or
+// mis-spelled env var on the deployment host does not silently lock out every
+// browser request. Environment variables still take precedence for local dev
+// and staging overrides via ALLOWED_ORIGINS.
+const PRODUCTION_ORIGINS = [
+  "https://trainings.experthubllc.com",
+  "https://experthubllc.com",
+  "https://www.experthubllc.com",
+];
+
 const allowedOrigins = [
+  ...PRODUCTION_ORIGINS,
   process.env.FRONTEND_URL,
   process.env.TRAINING_URL,
   ...(process.env.ALLOWED_ORIGINS || "").split(","),
 ]
   .map((value) => (value || "").trim().replace(/\/$/, ""))
-  .filter(Boolean);
+  .filter(Boolean)
+  // Deduplicate: if the env var already names a production URL, keep only one entry.
+  .filter((value, index, self) => self.indexOf(value) === index);
 
 const corsOptions = allowedOrigins.length
   ? {
