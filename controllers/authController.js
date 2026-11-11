@@ -549,6 +549,28 @@ const authControllers = {
         });
       }
 
+      const accessToken = issueAccessToken(newUser);
+      const userPayload = {
+        fullName: newUser.fullname,
+        id: newUser._id,
+        email: newUser.email,
+        role: newUser.role,
+        emailVerification: newUser.isVerified,
+        isVerified: newUser.isVerified === true,
+        assignedCourse: newUser.assignedCourse,
+        profilePicture: newUser.image,
+        otherCourse: newUser.otherCourse,
+        isGoogleLinked: newUser.isGoogleLinked,
+        ...(newUser.role === "affiliate"
+          ? {
+              affiliateId: newUser.affiliateId || null,
+              affiliateCode: newUser.affiliateCode || null,
+              affiliateStatus: affiliateStatus(newUser),
+            }
+          : {}),
+        ...surveyStanding(newUser),
+      };
+
       // A mail failure must not present as a failed registration: the account
       // exists, so reporting 500 would leave the user unable to re-register and
       // with no obvious way forward. Tell them to resend instead.
@@ -560,10 +582,18 @@ const authControllers = {
           message: "Account created, but we could not send your code. Please request a new one.",
           id: newUser._id,
           emailDelivered: false,
+          accessToken,
+          user: userPayload,
         });
       }
 
-      res.status(200).json({ message: "Verification code sent to email", id: newUser._id, emailDelivered: true });
+      res.status(200).json({
+        message: "Verification code sent to email",
+        id: newUser._id,
+        emailDelivered: true,
+        accessToken,
+        user: userPayload,
+      });
     } catch (error) {
       console.error(error);
       return res.status(500).json({ message: "Unexpected error during registration" });
