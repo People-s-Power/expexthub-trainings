@@ -20,6 +20,7 @@ const {
 } = require('../services/coursePaymentService.js');
 const { resolveForOwner, actingOwnerHeader } = require('../utils/actingOwner.js');
 const { ownershipMatch } = require('../utils/courseOwnership.js');
+const { ACCESS_GRANTS } = require('../utils/accessPrivileges.js');
 
 const DEFAULT_LIMIT = 25;
 const MAX_LIMIT = 100;
@@ -55,16 +56,19 @@ async function authorizeOwnerPrivilege(req, privilege, denialMessage) {
     req.user?.id || req.user?._id,
     actingOwnerHeader(req) || req.query?.ownerId || req.body?.ownerId || null,
     privilege,
-    denialMessage
+    denialMessage,
+    { forceMembership: Boolean(actingOwnerHeader(req)) }
   );
 }
 
-/** Reading the records requires the owner's "View Payments" grant. */
-const authorizePaymentView = (req) =>
+/** Reading chooses the page's grant: Admissions or Payments. */
+const authorizePaymentView = (req, grants = ACCESS_GRANTS.payments) =>
   authorizeOwnerPrivilege(
     req,
-    'View Payments',
-    'You do not have permission to view these payments'
+    grants,
+    grants === ACCESS_GRANTS.admissions
+      ? 'You do not have permission to view admissions'
+      : 'You do not have permission to view these payments'
   );
 
 /**
@@ -388,7 +392,10 @@ const paymentRecordController = {
    */
   listPaymentRecords: async (req, res) => {
     try {
-      const authz = await authorizePaymentView(req);
+      const grants = req.query?.view === 'admissions'
+        ? ACCESS_GRANTS.admissions
+        : ACCESS_GRANTS.payments;
+      const authz = await authorizePaymentView(req, grants);
       if (!authz.ok) return res.status(authz.status).json({ message: authz.message });
       const scoper = authz.scoper;
 
@@ -488,7 +495,10 @@ const paymentRecordController = {
    */
   listPaymentRecordCourses: async (req, res) => {
     try {
-      const authz = await authorizePaymentView(req);
+      const grants = req.query?.view === 'admissions'
+        ? ACCESS_GRANTS.admissions
+        : ACCESS_GRANTS.payments;
+      const authz = await authorizePaymentView(req, grants);
       if (!authz.ok) return res.status(authz.status).json({ message: authz.message });
       const scoper = authz.scoper;
 

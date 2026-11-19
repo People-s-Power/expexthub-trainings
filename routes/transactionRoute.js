@@ -7,6 +7,7 @@ const tutorSurface = require('../middlewares/tutorSurface.js');
 const { TUTOR_ROLES } = require('../utils/roles.js');
 const { validateObjectId } = require('../middlewares/validateRequest.js');
 const { paymentLimiter, walletLimiter, generalLimiter } = require('../middlewares/rateLimiter.js');
+const { ACCESS_GRANTS } = require('../utils/accessPrivileges.js');
 
 // Public endpoints
 transactionRouter.get('/banks', generalLimiter, transactionController.getBanks);
@@ -66,8 +67,12 @@ transactionRouter.post('/course-payment-plans/:planId/payments/wallet', authenti
 // controller then scopes the rows to that owner — the grant decides who may
 // look, the scope decides at what.
 const paymentRecordController = require('../controllers/paymentRecordController.js');
-transactionRouter.get('/payment-records', authenticate, tutorSurface(TUTOR_ROLES, 'View Payments'), generalLimiter, paymentRecordController.listPaymentRecords);
-transactionRouter.get('/payment-records/courses', authenticate, tutorSurface(TUTOR_ROLES, 'View Payments'), generalLimiter, paymentRecordController.listPaymentRecordCourses);
+const paymentRecordReadGrants = [...new Set([
+  ...ACCESS_GRANTS.admissions,
+  ...ACCESS_GRANTS.payments,
+])];
+transactionRouter.get('/payment-records', authenticate, tutorSurface(TUTOR_ROLES, paymentRecordReadGrants), generalLimiter, paymentRecordController.listPaymentRecords);
+transactionRouter.get('/payment-records/courses', authenticate, tutorSurface(TUTOR_ROLES, paymentRecordReadGrants), generalLimiter, paymentRecordController.listPaymentRecordCourses);
 // Recording an offline settlement of a student's outstanding balance, under its
 // own grant so a provider can let a member reconcile the list without also
 // letting them write money into the ledger. The controller re-resolves the

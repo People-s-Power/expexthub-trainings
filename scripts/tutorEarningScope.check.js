@@ -196,6 +196,14 @@ const adminReq = () => ({ user: { id: 'f'.repeat(24), role: 'admin' }, query: {}
 const memberReq = () => ({
   user: { id: MEMBER, role: 'affiliate' },
   scopeUserId: PROVIDER,
+  actingOwner: { _id: PROVIDER },
+  query: {},
+  headers: { 'x-acting-owner': PROVIDER },
+});
+const adminMemberReq = () => ({
+  user: { id: MEMBER, role: 'admin' },
+  scopeUserId: PROVIDER,
+  actingOwner: { _id: PROVIDER },
   query: {},
   headers: { 'x-acting-owner': PROVIDER },
 });
@@ -243,6 +251,14 @@ async function main() {
     'which is the provider\'s scope, not the member\'s own empty one',
     memberRefs[0] === 'tutor-earning-txn-1-' + TUTOR_ONE,
     `returned ${memberRefs.join(', ') || '(nothing)'}`,
+  );
+
+  const adminMemberList = await call(controller.listInstructors, adminMemberReq());
+  check(
+    'an admin-category team member is still scoped to the provider workspace',
+    (adminMemberList.body.records || []).length === 1 &&
+      adminMemberList.body.records[0]?.ref === 'tutor-earning-txn-1-' + TUTOR_ONE,
+    `returned ${(adminMemberList.body.records || []).map((row) => row.ref).join(', ')}`,
   );
 
   console.log('');

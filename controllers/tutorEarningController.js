@@ -43,11 +43,9 @@ function escapeRegex(value) {
 /**
  * Which rows this caller may see.
  *
- * An admin scopes the whole platform, so the filter is empty — which is the
- * product rule, not an oversight: the admin console's My Instructors screen is
- * the platform-wide one, and the provider's is the same screen narrowed to their
- * own catalogue. `resolveForOwner` already ignores the acting header for admins,
- * so this is the only place the distinction needs expressing.
+ * A signed-in platform admin scopes the whole platform, so the filter is empty.
+ * An admin acting as another provider is still a delegate, however, and must be
+ * narrowed to that provider just like every other team member.
  *
  * For everyone else the scope is the courses they own, read through
  * `scopeIdOf(req)` so a delegated team member sees the account they are working
@@ -60,7 +58,7 @@ function escapeRegex(value) {
  * totals would read low — the direction that looks like a quiet month.
  */
 function scopeFilter(req) {
-  if (req.user?.role === 'admin') return {};
+  if (req.user?.role === 'admin' && !req.actingOwner) return {};
 
   const scope = String(scopeIdOf(req));
   const spellings = [scope];
@@ -102,9 +100,8 @@ function rowFor(row, { includeProvider }) {
 /**
  * The My Instructors table.
  *
- * Mounted twice — once for a provider, once for an admin — because the guards
- * differ (a provider's route admits team members with the payments grant, an
- * admin's admits only admins) even though the rule below does not.
+ * Mounted twice — once for a provider, once for a platform admin. A delegated
+ * member in either workspace is authorised and scoped before this handler.
  */
 exports.listInstructors = async (req, res) => {
   try {
@@ -136,7 +133,7 @@ exports.listInstructors = async (req, res) => {
       TutorEarning.countDocuments(filter),
     ]);
 
-    const includeProvider = req.user?.role === 'admin';
+    const includeProvider = req.user?.role === 'admin' && !req.actingOwner;
 
     return res.json(paged(rows.map((row) => rowFor(row, { includeProvider })), total, { page, limit }));
   } catch (error) {

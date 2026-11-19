@@ -6,6 +6,7 @@ const tutorSurface = require("../middlewares/tutorSurface.js");
 const { TUTOR_ROLES, TUTOR_ONLY } = require("../utils/roles.js");
 const { validateObjectId } = require('../middlewares/validateRequest.js');
 const { generalLimiter, mailLimiter, paymentLimiter } = require('../middlewares/rateLimiter.js');
+const { ACCESS_GRANTS } = require('../utils/accessPrivileges.js');
 
 
 userRouter.get("/", (req, res) => {
@@ -28,10 +29,26 @@ userRouter.post("/premium", auth, paymentLimiter, userControllers.updateTutorLev
 // hash is over the caller's own id — it is never issued for somebody else.
 userRouter.get("/chat-identity", auth, userControllers.getChatIdentity);
 
-userRouter.get("/instructors", auth, tutorSurface(TUTOR_ONLY, 'Assign course to a Tutor'), userControllers.getInstructors);
+userRouter.get(
+  "/instructors",
+  auth,
+  (req, res, next) => tutorSurface(
+    TUTOR_ONLY,
+    req.query?.view === 'admissions' ? ACCESS_GRANTS.admissions : 'Assign course to a Tutor'
+  )(req, res, next),
+  userControllers.getInstructors
+);
 // Team members (impersonating a provider) also need the student directory to
 // enrol students on the provider's courses.
-userRouter.get("/students", auth, tutorSurface(TUTOR_ROLES, 'Enroll students'), userControllers.getStudents);
+userRouter.get(
+  "/students",
+  auth,
+  (req, res, next) => tutorSurface(
+    TUTOR_ROLES,
+    req.query?.view === 'admissions' ? ACCESS_GRANTS.admissions : 'Enroll students'
+  )(req, res, next),
+  userControllers.getStudents
+);
 // Searchable, capped directory of every account — backs the Users filter in the
 // admissions menu. Tutor-and-above only: it exposes names and email addresses.
 userRouter.get("/directory", auth, tutorSurface(TUTOR_ROLES, 'View Course Participant and send email reminder'), generalLimiter, userControllers.searchUsers);

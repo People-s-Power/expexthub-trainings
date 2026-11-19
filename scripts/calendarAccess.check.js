@@ -23,6 +23,8 @@ const MEMBER = 'c'.repeat(24);          // holds 'View Calender'
 const UNGRANTED = 'd'.repeat(24);       // holds only another privilege
 const MISSPELLED = 'e'.repeat(24);      // holds 'View Calendar', which matches nothing
 const PENDING = 'f'.repeat(24);         // invited, never accepted
+const NEW_GRANT = '1'.repeat(24);       // holds the explicit appointment-page grant
+const HANDLE_LEGACY = '2'.repeat(24);   // holds the other historic page grant
 const STRANGER = '9'.repeat(24);        // no relationship at all
 const THIRD_PARTY = '8'.repeat(24);     // on an appointment the provider is not on
 
@@ -64,6 +66,18 @@ const PEOPLE = {
     role: 'tutor',
     fullname: 'Pending',
     teamMembers: [entry(PROVIDER, [flag('View Calender')], 'pending')],
+  },
+  [NEW_GRANT]: {
+    _id: NEW_GRANT,
+    role: 'affiliate',
+    fullname: 'New Grant',
+    teamMembers: [entry(PROVIDER, [flag('Access Appointments')])],
+  },
+  [HANDLE_LEGACY]: {
+    _id: HANDLE_LEGACY,
+    role: 'affiliate',
+    fullname: 'Handle Legacy',
+    teamMembers: [entry(PROVIDER, [flag('Handle appointments')])],
   },
   [STRANGER]: { _id: STRANGER, role: 'tutor', fullname: 'Stranger', teamMembers: [] },
 };
@@ -185,6 +199,20 @@ async function main() {
     'so the provider appointments come back',
     (member.body?.appointment || []).length === 1,
     `it returned ${(member.body?.appointment || []).length}`,
+  );
+
+  const newGrant = await viewDiary(NEW_GRANT, PROVIDER, PROVIDER);
+  check(
+    'the explicit Appointment Access grant opens the provider diary',
+    newGrant.status === 200,
+    `answered ${newGrant.status}`,
+  );
+
+  const handleLegacy = await viewDiary(HANDLE_LEGACY, PROVIDER, PROVIDER);
+  check(
+    'the historic Handle appointments grant still opens the page',
+    handleLegacy.status === 200,
+    `answered ${handleLegacy.status}`,
   );
 
   const admin = await viewDiary(ADMIN, PROVIDER);

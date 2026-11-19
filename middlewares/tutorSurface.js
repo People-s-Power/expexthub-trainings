@@ -9,10 +9,11 @@ const { requestsActingOwner, resolveActingOwner, scopeIdOf } = require('../utils
  * affiliate, most often — so a role list can never admit them, which is why
  * every one of these routes answered 403 no matter what the provider granted.
  *
- * `privilege` names the grant the route needs, from the team privilege
- * catalogue. Omitting it means the route has no privilege behind it, and an
- * acting member is refused: a route nobody has decided how to gate must not be
- * opened by a header alone.
+ * `privilege` names the grant the route needs, or an array of accepted grants
+ * while a new page permission remains compatible with historical values.
+ * Omitting it means the route has no privilege behind it, and an acting member
+ * is refused: a route nobody has decided how to gate must not be opened by a
+ * header alone.
  *
  * Two properties make this safe to put in front of routes that have not been
  * audited individually:

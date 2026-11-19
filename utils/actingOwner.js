@@ -76,18 +76,19 @@ function requestsActingOwner(req) {
  *
  * Takes ids rather than a request so both carriers — the header and the
  * `ownerId` the payment screens send — reach the same decision by the same
- * code. `privilege` is a string from the team privilege catalogue, or null for
- * a route that has no privilege behind it; see `resolveActingOwner` for why
- * null refuses an acting member rather than allowing one. `ANY_MEMBERSHIP` is
- * the third answer, for the routes the product opens to every member — read its
- * own comment before using it.
+ * code. `privilege` is one stored privilege string, or an array of acceptable
+ * strings when a renamed grant keeps legacy aliases. Null/empty refuses an
+ * acting member; see `resolveActingOwner` for why. `options.forceMembership`
+ * marks a request as a provider-workspace delegation even when the actor's own
+ * role is admin. `ANY_MEMBERSHIP` is the third answer, for routes the product
+ * opens to every member — read its own comment before using it.
  *
  * Returns `{ ok, status, message, caller, scoper, acting }`. `caller` is the
  * actor's stored record and `scoper` is the account whose data may be touched —
  * the owner when acting, the caller otherwise. Both are documents, because the
  * payment queries scope on `_id` in both its ObjectId and string spellings.
  */
-async function resolveForOwner(actorId, requestedOwnerId, privilege, denialMessage) {
+async function resolveForOwner(actorId, requestedOwnerId, privilege, denialMessage, options = {}) {
   const denial = denialMessage || DENIED;
 
   if (!actorId) {
@@ -102,10 +103,14 @@ async function resolveForOwner(actorId, requestedOwnerId, privilege, denialMessa
   const actorIdString = String(caller._id);
   const requested = requestedOwnerId ? String(requestedOwnerId) : '';
 
-  // An admin already scopes the whole platform, so a header naming an account
-  // could only ever narrow them. Ignoring it keeps their view unchanged rather
-  // than quietly hiding rows they are entitled to see.
-  const acting = requested !== '' && requested !== actorIdString && caller.role !== 'admin';
+  // Platform admins historically use explicit ids to inspect the platform and
+  // remain unrestricted by default. A workspace request opts into delegation
+  // semantics (`forceMembership`) so an admin-category team member is checked
+  // against the same accepted membership and grants as every other member.
+  const acting =
+    requested !== '' &&
+    requested !== actorIdString &&
+    (caller.role !== 'admin' || options.forceMembership === true);
 
   // Not an acting request: the caller works in their own account, exactly as
   // every route behaved before this existed.
@@ -135,12 +140,18 @@ async function resolveForOwner(actorId, requestedOwnerId, privilege, denialMessa
   // A route with no privilege behind it is refused rather than guessed at. If
   // nobody has decided what grant opens a route, a member holding some other
   // grant must not be able to reach it by naming an owner.
+  const acceptedPrivileges = Array.isArray(privilege)
+    ? privilege.filter((value) => typeof value === 'string' && value !== '')
+    : typeof privilege === 'string' && privilege !== ''
+      ? [privilege]
+      : [];
   const granted =
     privilege === ANY_MEMBERSHIP ||
-    (typeof privilege === 'string' &&
-      privilege !== '' &&
+    (acceptedPrivileges.length > 0 &&
       Array.isArray(entry.privileges) &&
-      entry.privileges.some((flag) => flag.value === privilege && flag.checked));
+      entry.privileges.some(
+        (flag) => flag.checked && acceptedPrivileges.includes(flag.value)
+      ));
   if (!granted) {
     return { ok: false, status: 403, message: denial };
   }
@@ -161,16 +172,18 @@ async function resolveForOwner(actorId, requestedOwnerId, privilege, denialMessa
 /**
  * Resolve the acting owner named by the request's `X-Acting-Owner` header.
  *
- * `privilege` should come from the team privilege catalogue. Omitting it means
- * "this route has no privilege behind it", and an acting member is then refused:
- * fail closed, so an ungated route cannot be opened by a header alone.
+ * `privilege` should come from the team privilege catalogue and may be an array
+ * of accepted aliases. Omitting it means "this route has no privilege behind
+ * it", and an acting member is then refused: fail closed, so an ungated route
+ * cannot be opened by a header alone.
  */
 const resolveActingOwner = (req, privilege, denialMessage) =>
   resolveForOwner(
     req.user?.id || req.user?._id,
     actingOwnerHeader(req) || null,
     privilege,
-    denialMessage
+    denialMessage,
+    { forceMembership: true }
   );
 
 /**

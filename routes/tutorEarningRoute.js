@@ -2,11 +2,11 @@ const express = require('express');
 const tutorEarningRouter = express.Router();
 
 const authenticate = require('../middlewares/auth');
-const authorize = require('../middlewares/authorize');
 const tutorSurface = require('../middlewares/tutorSurface');
 const tutorEarning = require('../controllers/tutorEarningController');
 const { TUTOR_ROLES } = require('../utils/roles.js');
 const { generalLimiter } = require('../middlewares/rateLimiter.js');
+const { ACCESS_GRANTS } = require('../utils/accessPrivileges.js');
 
 /**
  * The tutor earning ledger.
@@ -23,15 +23,15 @@ const { generalLimiter } = require('../middlewares/rateLimiter.js');
  */
 
 // -----------------------------------------------------------------------------
-// Provider routes. Reading money, so both are the same "View Payments" grant that
-// opens the payment records; a team member holding it reaches the account they are
+// Provider routes. My Instructors has its own page grant; View Payments remains
+// an accepted legacy alias. A granted member reaches the provider they are
 // acting for, which is exactly what `scopeIdOf(req)` resolves in the controller.
 // -----------------------------------------------------------------------------
 
 tutorEarningRouter.get(
   '/instructors',
   authenticate,
-  tutorSurface(TUTOR_ROLES, 'View Payments'),
+  tutorSurface(TUTOR_ROLES, ACCESS_GRANTS.instructors),
   generalLimiter,
   tutorEarning.listInstructors
 );
@@ -39,21 +39,20 @@ tutorEarningRouter.get(
 tutorEarningRouter.get(
   '/summary',
   authenticate,
-  tutorSurface(TUTOR_ROLES, 'View Payments'),
+  tutorSurface(TUTOR_ROLES, ACCESS_GRANTS.instructors),
   generalLimiter,
   tutorEarning.summary
 );
 
 // -----------------------------------------------------------------------------
-// Admin routes. The same table unscoped — the platform-wide My Instructors screen.
-// Declared under its own prefix with its own admin guard, matching how the
-// affiliate surface nests its admin routes rather than inventing a second router.
+// Admin routes. A signed-in platform admin remains unscoped; an acting team
+// member is admitted only by My Instructors access and stays provider-scoped.
 // -----------------------------------------------------------------------------
 
 tutorEarningRouter.get(
   '/admin/instructors',
   authenticate,
-  authorize('admin'),
+  tutorSurface(['admin'], ACCESS_GRANTS.instructors),
   generalLimiter,
   tutorEarning.listInstructors
 );
@@ -61,7 +60,7 @@ tutorEarningRouter.get(
 tutorEarningRouter.get(
   '/admin/summary',
   authenticate,
-  authorize('admin'),
+  tutorSurface(['admin'], ACCESS_GRANTS.instructors),
   generalLimiter,
   tutorEarning.summary
 );

@@ -4,12 +4,13 @@ const User = require("../models/user.js");
 const createZoomMeeting = require("../utils/createZoomMeeting.js");
 const mongoose = require('mongoose'); // Ensure mongoose is imported
 const { sendEmailReminder } = require("../utils/sendEmailReminder.js");
-const { resolveForOwner, resolveActingOwner } = require("../utils/actingOwner.js");
+const { actingOwnerHeader, resolveForOwner, resolveActingOwner } = require("../utils/actingOwner.js");
+const { ACCESS_GRANTS } = require("../utils/accessPrivileges.js");
 
 const appointmentControllers = {
   bookAppointment: async (req, res) => {
     try {
-      const actorId = String(req.user?.id || '');
+      const actorId = String(req.scopeUserId || req.user?.id || '');
       const { to, mode, category, reason, date, time, location, room, phone } = req.body;
       if (!actorId || !to || !mode || !category || !reason || !date || !time) {
         return res.status(400).json({ message: 'Mode, category, reason, date, and time are required' });
@@ -65,12 +66,20 @@ const appointmentControllers = {
       // when the member's own record carries an accepted membership granting
       // `View Calender`, and otherwise resolves to the caller acting for
       // themselves, which is exactly the check this replaced.
-      const authz = await resolveForOwner(
-        req.user?.id,
-        id,
-        'View Calender',
-        'You do not have permission to view these appointments',
-      )
+      const hasActingHeader = Boolean(actingOwnerHeader(req));
+      const authz = req.user?.role === 'admin' && !hasActingHeader
+        ? {
+            ok: true,
+            scoper: { _id: id },
+            caller: { _id: req.user?.id },
+            acting: false,
+          }
+        : await resolveForOwner(
+            req.user?.id,
+            id,
+            ACCESS_GRANTS.appointments,
+            'You do not have permission to view these appointments',
+          )
       if (!authz.ok) return res.status(authz.status).json({ message: authz.message })
 
       // Read from the resolved account rather than the raw path value, so a member
@@ -98,7 +107,7 @@ const appointmentControllers = {
       // while a member is inside a provider's workspace. With no header — every
       // ordinary request — this resolves to the caller and the participant test
       // below is the one that was here before.
-      const authz = await resolveActingOwner(req, 'View Calender')
+      const authz = await resolveActingOwner(req, ACCESS_GRANTS.appointments)
       if (!authz.ok) return res.status(authz.status).json({ message: authz.message })
 
       const appointment = await Appointment.findById(id).populate({ path: 'from to', select: "profilePicture fullname _id" }).lean();;
@@ -122,34 +131,45 @@ const appointmentControllers = {
   },
 
   editAppointmet: async (req, res) => {
-    const appointment = await Appointment.findById(req.params.id)
-
-    if (!appointment) return res.status(404).json({ message: 'Appointment not found' });
-    if (String(appointment.from) !== String(req.user?.id) && req.user?.role !== 'admin') {
-      return res.status(403).json({ message: 'Only the appointment creator can edit it' });
-    }
-
-    const user = await User.findById(appointment.from);
-    const tutor = await User.findById(appointment.to);
-
     try {
+      const appointment = await Appointment.findById(req.params.id)
+
+      if (!appointment) return res.status(404).json({ message: 'Appointment not found' });
+      const scopeId = String(req.scopeUserId || req.user?.id || '');
+      const isParticipant = [String(appointment.from), String(appointment.to)].includes(scopeId);
+      const allowed = req.actingOwner
+        ? isParticipant
+        : String(appointment.from) === String(req.user?.id) || req.user?.role === 'admin';
+      if (!allowed) {
+        return res.status(403).json({ message: 'You can only edit appointments in this workspace' });
+      }
+
+      const user = await User.findById(appointment.from);
+      const tutor = await User.findById(appointment.to);
+
+      // Participants are fixed when an appointment is edited. Trusting `from`
+      // or `to` from the browser would let an otherwise authorised editor move
+      // the record into somebody else's diary.
+      const { from, to, _id, ...changes } = req.body || {};
       const updateAppointment = await Appointment.updateOne({
         _id: req.params.id
       }, {
-        ...req.body
+        ...changes
       }, {
         new: true
       })
-      try {
-        await Notification.create({
-          title: "Appointment Updated",
-          content: `${user.fullname} just updated an appointment with you!`,
-          contentId: appointment._id,
-          userId: appointment.to,
-        });
-        await sendEmailReminder(tutor.email, `${user.fullname} just updates an appointment with you!`, 'Appointment',)
-      } catch (error) {
-        console.error("Error creating notification:", error);
+      if (user && tutor) {
+        try {
+          await Notification.create({
+            title: "Appointment Updated",
+            content: `${user.fullname} just updated an appointment with you!`,
+            contentId: appointment._id,
+            userId: appointment.to,
+          });
+          await sendEmailReminder(tutor.email, `${user.fullname} just updates an appointment with you!`, 'Appointment',)
+        } catch (error) {
+          console.error("Error creating notification:", error);
+        }
       }
       res.json(updateAppointment);
     } catch (error) {
@@ -169,8 +189,13 @@ const appointmentControllers = {
       // Attempt to delete the appointment
     const existing = await Appointment.findById(req.params.id);
     if (!existing) return res.status(404).json({ message: 'Appointment not found' });
-    if (String(existing.from) !== String(req.user?.id) && req.user?.role !== 'admin') {
-      return res.status(403).json({ message: 'Only the appointment creator can delete it' });
+    const scopeId = String(req.scopeUserId || req.user?.id || '');
+    const isParticipant = [String(existing.from), String(existing.to)].includes(scopeId);
+    const allowed = req.actingOwner
+      ? isParticipant
+      : String(existing.from) === String(req.user?.id) || req.user?.role === 'admin';
+    if (!allowed) {
+      return res.status(403).json({ message: 'You can only delete appointments in this workspace' });
     }
     const appointment = await Appointment.deleteOne({ _id: req.params.id });
 
@@ -187,10 +212,13 @@ const appointmentControllers = {
 
   updateUserAvailability: async (req, res) => {
     try {
-      if (String(req.params.id) !== String(req.user?.id) && req.user?.role !== 'admin') {
+      const scopeId = String(req.scopeUserId || req.user?.id || '');
+      if (String(req.params.id) !== scopeId && req.user?.role !== 'admin') {
         return res.status(403).json({ message: 'You do not have permission to update this availability' });
       }
-      const user = await User.findById(req.params.id);
+      const user = await User.findById(
+        req.user?.role === 'admin' && !req.actingOwner ? req.params.id : scopeId
+      );
       if (!user) return res.status(404).json({ message: 'User not found' });
       user.days = req.body.days;
       user.mode = req.body.mode;
