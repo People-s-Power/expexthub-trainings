@@ -53,31 +53,13 @@ const assessmentControllers = {
 
   createAssessmentQuestions: async (req, res) => {
     try {
-      const assessmentsData = req.body; // Array of assessments
+      const { image, ...assessmentData } = req.body;
+      if (image) {
+        assessmentData.image = await upload(image);
+      }
 
-      // const { image } = req.files;
-      const cloudFile = await upload(req.body.image);
-      assessmentsData.image = cloudFile.url
-
-      // const assessments = assessmentsData.map(({ question, answer1, answer2, answer3, correctAnswerIndex }) => {
-      //   const answers = [answer1, answer2, answer3];
-
-      //   if (correctAnswerIndex < 0 || correctAnswerIndex >= answers.length) {
-      //     return res.status(400).json({ message: 'Correct answer index is invalid.' });
-      //   }
-
-      //   return {
-      //     question,
-      //     answers,
-      //     correctAnswerIndex,
-      //   };
-      // });
-
-      const newAssessments = await Assessment.create(assessmentsData);
-      // await newAssessments.save()
-
-
-      return res.status(200).json({ message: 'Assessment data saved successfully', assessments: newAssessments });
+      const assessment = await Assessment.create(assessmentData);
+      return res.status(200).json({ message: 'Assessment data saved successfully', assessments: assessment });
     } catch (error) {
       console.error(error);
       return res.status(500).json({ message: 'Unexpected error during assessment processing' });

@@ -8,7 +8,6 @@ const assessmentSchema = new mongoose.Schema(
     },
     image: {
       type: String,
-      required: true
     },
     assignedStudents: [{
       type: mongoose.Schema.Types.ObjectId,
