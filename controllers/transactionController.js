@@ -19,6 +19,7 @@ const {
   grantCourseAccess,
   creditInstructor,
   initializeGatewayCheckout,
+  initializeFullCourseCheckout,
   CHECKOUT_REUSE_WINDOW_MS,
 } = require('../services/coursePaymentService.js');
 const {
@@ -247,7 +248,6 @@ async function checkPurchaseEligibility({ course, user, userId, renewal = false 
 
 const transactionController = {
   initializeCoursePayment: async (req, res) => {
-    let transaction;
     try {
       const userId = req.user.id;
       const { courseId } = req.body;
@@ -264,50 +264,15 @@ const transactionController = {
         return res.status(status).json(body);
       }
 
-      const amount = Number(course.fee || 0);
-      if (!Number.isFinite(amount) || amount <= 0) return res.status(400).json({ message: 'This course does not require payment' });
-
-      // Reuse a still-open checkout instead of stacking pending charges when a
-      // student clicks Enrol repeatedly or returns to the tab.
-      const openTransaction = await Transaction.findOne({
-        userId,
-        courseId,
-        type: 'course_payment',
-        status: 'pending',
-        amount,
-        'metadata.checkoutLink': { $exists: true },
-        'metadata.renewal': renewal,
-        date: { $gte: new Date(Date.now() - 30 * 60 * 1000) },
-      }).sort({ date: -1 });
-      if (openTransaction?.metadata?.checkoutLink) {
-        return res.status(200).json({ link: openTransaction.metadata.checkoutLink, txRef: openTransaction.txRef, reused: true });
-      }
-
-      const txRef = `course-${course._id}-${user._id}-${crypto.randomUUID()}`;
-      transaction = await Transaction.create({
-        userId,
-        courseId,
-        amount,
-        txRef,
-        type: 'course_payment',
-        status: 'pending',
-        currency: 'NGN',
-        metadata: { title: course.title, courseFeeSnapshot: amount, renewal },
-      });
-
-      const link = await initializeGatewayCheckout({
-        txRef,
-        amount,
-        customer: { email: user.email, name: user.fullname, phone: user.phone },
-        description: `${renewal ? 'Renewal of' : 'Enrollment for'} ${course.title}`,
-        meta: { userId: String(userId), courseId: String(courseId), renewal: String(renewal) },
+      const checkout = await initializeFullCourseCheckout({
+        course,
+        user,
+        renewal,
         redirectUrl: req.body.redirect_url,
       });
-
-      await Transaction.updateOne({ _id: transaction._id }, { $set: { 'metadata.checkoutLink': link } });
-      return res.status(201).json({ link, txRef });
+      return res.status(checkout.reused ? 200 : 201).json(checkout);
     } catch (error) {
-      if (transaction) await Transaction.updateOne({ _id: transaction._id, status: 'pending' }, { $set: { status: 'failed' } });
+      if (error.status && !error.isAxiosError) return res.status(error.status).json({ message: error.message });
       console.error('Course payment initialization failed:', error.response?.data || error.message);
       return res.status(502).json({ message: 'Unable to start payment. Please try again.' });
     }

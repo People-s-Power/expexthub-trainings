@@ -17,10 +17,14 @@ const {
   grantCourseAccess,
   creditInstructor,
   summarizeEnrollmentPaid,
+  initializeInstallmentCheckout,
+  initializeFullCourseCheckout,
 } = require('../services/coursePaymentService.js');
 const { resolveForOwner, actingOwnerHeader } = require('../utils/actingOwner.js');
 const { ownershipMatch } = require('../utils/courseOwnership.js');
 const { ACCESS_GRANTS } = require('../utils/accessPrivileges.js');
+const { TUTOR_ROLES, isLearnerRole } = require('../utils/roles.js');
+const { isValidObjectId } = require('../middlewares/validateRequest.js');
 
 const DEFAULT_LIMIT = 25;
 const MAX_LIMIT = 100;
@@ -44,10 +48,8 @@ const TIMELINE_LIMIT = 50;
  * than two that can drift apart.
  *
  * `privilege` is what separates reading from collecting: "View Payments" opens
- * the records, and "Collect Payment Balance" additionally permits recording an
- * offline settlement. They are separate grants on purpose, so a provider can
- * let a team member reconcile the list without also letting them write money
- * into the ledger.
+ * the records, and "Collect Payment Balance" also permits opening checkout or
+ * recording an offline settlement.
  *
  * Returns `{ ok, status, message, caller, scoper }`.
  */
@@ -523,6 +525,72 @@ const paymentRecordController = {
     } catch (error) {
       console.error('List payment record courses failed:', error);
       return res.status(500).json({ message: 'Unable to load courses' });
+    }
+  },
+
+  initializeStudentBalance: async (req, res) => {
+    try {
+      const authz = await authorizeOwnerPrivilege(
+        req,
+        'Collect Payment Balance',
+        'You do not have permission to collect payments',
+      );
+      if (!authz.ok) return res.status(authz.status).json({ message: authz.message });
+      const { caller, scoper } = authz;
+      if (caller.blocked || scoper.blocked || !TUTOR_ROLES.includes(scoper.role)) {
+        return res.status(403).json({ message: 'You do not have permission to collect payments' });
+      }
+
+      const { courseId, studentId, amount, redirect_url: redirectUrl } = req.body || {};
+      if (!isValidObjectId(courseId)) return res.status(400).json({ message: 'Invalid course id' });
+      if (!isValidObjectId(studentId)) return res.status(400).json({ message: 'Invalid student id' });
+
+      const course = await Course.collection.findOne(courseScopeFor(scoper, courseId), {
+        projection: { title: 1, fee: 1, enrollments: 1 },
+      });
+      if (!course) return res.status(404).json({ message: 'Course not found' });
+      const student = await User.findById(studentId).select('fullname email phone role blocked');
+      if (!student || !isLearnerRole(student.role)) return res.status(404).json({ message: 'Student not found' });
+      const enrollment = (course.enrollments || []).find(entry => String(entry.user) === String(student._id));
+      if (!enrollment) return res.status(404).json({ message: 'Student is not enrolled on this course' });
+      if (enrollment.scholarship === true || enrollment.status === 'scholarship') {
+        return res.status(409).json({ message: 'This scholarship enrollment has no outstanding balance' });
+      }
+      if (student.blocked) return res.status(403).json({ message: 'This account is not permitted to pay' });
+      if (!student.email) return res.status(400).json({ message: 'Add a student email address before starting checkout' });
+
+      const paymentScope = { courseId: course._id, userId: student._id };
+      const [plan, paidInFull] = await Promise.all([
+        CoursePaymentPlan.findOne({ ...paymentScope, status: { $ne: 'cancelled' } }).sort({ updatedAt: -1 }),
+        Transaction.exists({ ...paymentScope, type: { $in: FULL_PAYMENT_TYPES }, status: 'successful' }),
+      ]);
+      if (paidInFull) return res.status(409).json({ message: 'This course is already fully paid' });
+
+      const initiatedBy = caller._id;
+      let checkout;
+      if (plan) {
+        if (refreshDueStatus(plan)) await plan.save();
+        checkout = await initializeInstallmentCheckout({
+          plan,
+          user: student,
+          amount: amount ?? toMajorUnits(planOutstandingMinor(plan)),
+          redirectUrl,
+          initiatedBy,
+        });
+      } else {
+        const feeMinor = toMinorUnits(course.fee);
+        if (!feeMinor) return res.status(409).json({ message: 'This student has no outstanding balance on this course' });
+        if (amount !== undefined && toMinorUnits(amount) !== feeMinor) {
+          return res.status(400).json({ message: 'This balance must be paid in full. Refresh the payment record to check the current fee.' });
+        }
+        checkout = await initializeFullCourseCheckout({ course, user: student, redirectUrl, initiatedBy });
+      }
+
+      return res.status(checkout.reused ? 200 : 201).json(checkout);
+    } catch (error) {
+      if (error.status && !error.isAxiosError) return res.status(error.status).json({ message: error.message });
+      console.error('Student balance checkout failed:', error.response?.data || error.message);
+      return res.status(502).json({ message: 'Unable to start payment. Please try again.' });
     }
   },
 

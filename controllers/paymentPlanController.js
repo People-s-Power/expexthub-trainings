@@ -4,7 +4,6 @@ const User = require('../models/user.js');
 const Transaction = require('../models/transactions.js');
 const CoursePaymentPlan = require('../models/coursePaymentPlans.js');
 const {
-  toMinorUnits,
   toMajorUnits,
   serializePlan,
   refreshDueStatus,
@@ -16,7 +15,7 @@ const {
   resolvePartPaymentPolicy,
   releaseStalePayments,
   FULL_PAYMENT_TYPES,
-  initializeGatewayCheckout,
+  initializeInstallmentCheckout,
 } = require('../services/coursePaymentService.js');
 
 function authenticatedUserId(req) {
@@ -148,94 +147,23 @@ const paymentPlanController = {
    * is a request, never the authority.
    */
   initializePayment: async (req, res) => {
-    let transaction;
-    let plan;
-    let paymentNumber;
     try {
-      plan = await getOwnedPlan(req, res);
+      const plan = await getOwnedPlan(req, res);
       if (!plan) return;
 
       const user = await validateStudent(authenticatedUserId(req));
-
-      if (plan.status === 'completed') return res.status(409).json({ message: 'This course is already fully paid', plan: serializePlan(plan) });
-      if (plan.status === 'cancelled') return res.status(409).json({ message: 'This payment plan has been cancelled' });
-
-      await releaseStalePayments(plan);
-
-      // Reuse a still-open checkout for the same amount instead of stacking charges
-      // when a student clicks Pay twice or returns to the tab.
-      const requestedMinor = toMinorUnits(req.body.amount);
-      const openPayment = (plan.installments || []).find(entry => entry.status === 'processing' && entry.amountMinor === requestedMinor);
-      if (openPayment?.txRef) {
-        const existing = await Transaction.findOne({ txRef: openPayment.txRef, status: 'pending' });
-        if (existing?.metadata?.checkoutLink) {
-          return res.status(200).json({ link: existing.metadata.checkoutLink, txRef: existing.txRef, plan: serializePlan(plan), reused: true });
-        }
-      }
-
-      const { amountMinor, error } = validatePaymentAmount(plan, req.body.amount);
-      if (error) return res.status(400).json({ message: error, plan: serializePlan(plan) });
-
-      paymentNumber = nextPaymentNumber(plan);
-      const txRef = `course-plan-${plan._id}-${paymentNumber}-${crypto.randomUUID()}`;
-      transaction = await Transaction.create({
-        userId: plan.userId,
-        courseId: plan.courseId,
-        paymentPlanId: plan._id,
-        installmentNumber: paymentNumber,
-        amount: toMajorUnits(amountMinor),
-        txRef,
-        type: 'course_installment',
-        status: 'pending',
-        currency: plan.currency,
-        metadata: { title: plan.priceSnapshot?.courseTitle, paymentNumber },
-      });
-
-      plan.installments.push({
-        number: paymentNumber,
-        amountMinor,
-        status: 'processing',
-        txRef,
-        attempts: 1,
-        lastAttemptAt: new Date(),
-      });
-      await plan.save();
-
-      const outstandingAfter = toMajorUnits(Math.max(0, planOutstandingMinor(plan) - amountMinor));
-      const link = await initializeGatewayCheckout({
-        txRef,
-        amount: transaction.amount,
-        currency: transaction.currency,
-        customer: { email: user.email, name: user.fullname, phone: user.phone },
-        description: `Part payment for ${plan.priceSnapshot?.courseTitle || 'course'}${outstandingAfter > 0 ? ` (balance after: ${outstandingAfter})` : ' (final payment)'}`,
-        meta: {
-          userId: String(plan.userId),
-          courseId: String(plan.courseId),
-          paymentPlanId: String(plan._id),
-          installmentNumber: paymentNumber,
-        },
+      const checkout = await initializeInstallmentCheckout({
+        plan,
+        user,
+        amount: req.body.amount,
         redirectUrl: req.body.redirect_url,
       });
-
-      transaction.metadata = { ...(transaction.metadata || {}), checkoutLink: link };
-      await transaction.save();
-      return res.status(201).json({ link, txRef, plan: serializePlan(plan) });
+      return res.status(checkout.reused ? 200 : 201).json(checkout);
     } catch (error) {
-      if (transaction) {
-        await Transaction.updateOne({ _id: transaction._id, status: 'pending' }, { $set: { status: 'failed' } });
-        if (plan && paymentNumber) {
-          // Re-read before rolling back: the webhook may have already settled this
-          // payment while the checkout call was failing on our side.
-          const fresh = await CoursePaymentPlan.findById(plan._id);
-          const freshPayment = fresh?.installments.find(item => item.number === paymentNumber);
-          if (freshPayment?.status === 'processing') {
-            freshPayment.status = 'failed';
-            await fresh.save();
-          }
-        }
+      if (error.status && !error.isAxiosError) {
+        return res.status(error.status).json({ message: error.message, code: error.code, plan: error.plan });
       }
       console.error('Part payment initialization failed:', error.response?.data || error.message);
-      if (error.status) return res.status(error.status).json({ message: error.message, code: error.code });
       return res.status(502).json({ message: 'Unable to start payment. Please try again.' });
     }
   },

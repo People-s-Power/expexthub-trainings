@@ -1018,6 +1018,150 @@ async function initializeGatewayCheckout({ txRef, amount, currency = 'NGN', cust
   return link;
 }
 
+async function initializeInstallmentCheckout({ plan, user, amount, redirectUrl, initiatedBy }) {
+  if (plan.status === 'cancelled') {
+    throw Object.assign(new Error('This payment plan has been cancelled'), { status: 409 });
+  }
+  if (plan.status === 'completed' || planOutstandingMinor(plan) <= 0) {
+    throw Object.assign(new Error('This course is already fully paid'), { status: 409, plan: serializePlan(plan) });
+  }
+
+  await releaseStalePayments(plan);
+
+  const requestedMinor = toMinorUnits(amount);
+  const openPayment = (plan.installments || []).find(entry => entry.status === 'processing' && entry.amountMinor === requestedMinor);
+  if (openPayment?.txRef) {
+    const existing = await Transaction.findOne({ txRef: openPayment.txRef, status: 'pending' });
+    if (existing?.metadata?.checkoutLink) {
+      return { link: existing.metadata.checkoutLink, txRef: existing.txRef, plan: serializePlan(plan), reused: true };
+    }
+    throw Object.assign(new Error('A payment is already in progress. Please try again shortly.'), { status: 409 });
+  }
+
+  const { amountMinor, error } = validatePaymentAmount(plan, amount);
+  if (error) throw Object.assign(new Error(error), { status: 400, plan: serializePlan(plan) });
+
+  const paymentNumber = nextPaymentNumber(plan);
+  const txRef = `course-plan-${plan._id}-${paymentNumber}-${crypto.randomUUID()}`;
+  const attempt = { number: paymentNumber, amountMinor, status: 'processing', txRef, attempts: 1, lastAttemptAt: new Date() };
+  const reservedPlan = await CoursePaymentPlan.findOneAndUpdate(
+    {
+      _id: plan._id,
+      status: plan.status,
+      amountPaidMinor: plan.amountPaidMinor || { $in: [0, null] },
+      'installments.number': { $ne: paymentNumber },
+    },
+    { $push: { installments: attempt }, $inc: { __v: 1 } },
+    { new: true, runValidators: true },
+  );
+  if (!reservedPlan) {
+    throw Object.assign(new Error('The balance changed while starting payment. Refresh and try again.'), { status: 409 });
+  }
+
+  let transaction;
+  try {
+    transaction = await Transaction.create({
+      userId: plan.userId,
+      courseId: plan.courseId,
+      paymentPlanId: plan._id,
+      installmentNumber: paymentNumber,
+      amount: toMajorUnits(amountMinor),
+      txRef,
+      type: 'course_installment',
+      status: 'pending',
+      currency: plan.currency,
+      metadata: {
+        title: plan.priceSnapshot?.courseTitle,
+        paymentNumber,
+        ...(initiatedBy ? { initiatedBy: String(initiatedBy), channel: 'staff_balance_checkout' } : {}),
+      },
+    });
+
+    const outstandingAfter = toMajorUnits(Math.max(0, planOutstandingMinor(plan) - amountMinor));
+    const link = await initializeGatewayCheckout({
+      txRef,
+      amount: transaction.amount,
+      currency: transaction.currency,
+      customer: { email: user.email, name: user.fullname, phone: user.phone },
+      description: `Part payment for ${plan.priceSnapshot?.courseTitle || 'course'}${outstandingAfter > 0 ? ` (balance after: ${outstandingAfter})` : ' (final payment)'}`,
+      meta: {
+        userId: String(plan.userId),
+        courseId: String(plan.courseId),
+        paymentPlanId: String(plan._id),
+        installmentNumber: paymentNumber,
+      },
+      redirectUrl,
+    });
+
+    await Transaction.updateOne({ _id: transaction._id }, { $set: { 'metadata.checkoutLink': link } });
+    return { link, txRef, plan: serializePlan(reservedPlan) };
+  } catch (error) {
+    if (transaction) await Transaction.updateOne({ _id: transaction._id, status: 'pending' }, { $set: { status: 'failed' } });
+    await CoursePaymentPlan.updateOne(
+      { _id: plan._id, installments: { $elemMatch: { txRef, status: 'processing' } } },
+      { $set: { 'installments.$.status': 'failed' } },
+    );
+    throw error;
+  }
+}
+
+async function initializeFullCourseCheckout({ course, user, redirectUrl, renewal = false, initiatedBy }) {
+  const userId = user._id;
+  const courseId = course._id;
+  const amount = Number(course.fee || 0);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    throw Object.assign(new Error('This course does not require payment'), { status: 400 });
+  }
+
+  const openTransaction = await Transaction.findOne({
+    userId,
+    courseId,
+    type: 'course_payment',
+    status: 'pending',
+    'metadata.renewal': renewal ? true : { $ne: true },
+    date: { $gte: new Date(Date.now() - CHECKOUT_REUSE_WINDOW_MS) },
+  }).sort({ date: -1 });
+  if (openTransaction) {
+    if (openTransaction.amount === amount && openTransaction.metadata?.checkoutLink) {
+      return { link: openTransaction.metadata.checkoutLink, txRef: openTransaction.txRef, reused: true };
+    }
+    throw Object.assign(new Error('A payment is already in progress for this course.'), { status: 409 });
+  }
+
+  const txRef = `course-${courseId}-${userId}-${crypto.randomUUID()}`;
+  const transaction = await Transaction.create({
+    userId,
+    courseId,
+    amount,
+    txRef,
+    type: 'course_payment',
+    status: 'pending',
+    currency: 'NGN',
+    metadata: {
+      title: course.title,
+      courseFeeSnapshot: amount,
+      renewal,
+      ...(initiatedBy ? { initiatedBy: String(initiatedBy), channel: 'staff_balance_checkout' } : {}),
+    },
+  });
+
+  try {
+    const link = await initializeGatewayCheckout({
+      txRef,
+      amount,
+      customer: { email: user.email, name: user.fullname, phone: user.phone },
+      description: `${renewal ? 'Renewal of' : initiatedBy ? 'Payment for' : 'Enrollment for'} ${course.title}`,
+      meta: { userId: String(userId), courseId: String(courseId), renewal: String(renewal) },
+      redirectUrl,
+    });
+    await Transaction.updateOne({ _id: transaction._id }, { $set: { 'metadata.checkoutLink': link } });
+    return { link, txRef };
+  } catch (error) {
+    await Transaction.updateOne({ _id: transaction._id, status: 'pending' }, { $set: { status: 'failed' } });
+    throw error;
+  }
+}
+
 /**
  * Opens or reuses the live part-payment plan for a student on a course.
  *
@@ -1142,4 +1286,6 @@ module.exports = {
   hasActiveCourseAccess,
   resolveRedirectUrl,
   initializeGatewayCheckout,
+  initializeInstallmentCheckout,
+  initializeFullCourseCheckout,
 };

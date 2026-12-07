@@ -73,11 +73,9 @@ const paymentRecordReadGrants = [...new Set([
 ])];
 transactionRouter.get('/payment-records', authenticate, tutorSurface(TUTOR_ROLES, paymentRecordReadGrants), generalLimiter, paymentRecordController.listPaymentRecords);
 transactionRouter.get('/payment-records/courses', authenticate, tutorSurface(TUTOR_ROLES, paymentRecordReadGrants), generalLimiter, paymentRecordController.listPaymentRecordCourses);
-// Recording an offline settlement of a student's outstanding balance, under its
-// own grant so a provider can let a member reconcile the list without also
-// letting them write money into the ledger. The controller re-resolves the
-// acting owner and scopes the course to it, so the privilege decides who may
-// collect and the scope decides on what.
+// Checkout and offline settlement are separate actions, both gated by the
+// collection grant and scoped to the acting owner's courses in the controller.
+transactionRouter.post('/payment-records/initialize-balance-payment', authenticate, tutorSurface(TUTOR_ROLES, 'Collect Payment Balance'), paymentLimiter, paymentRecordController.initializeStudentBalance);
 transactionRouter.post('/payment-records/settle-balance', authenticate, tutorSurface(TUTOR_ROLES, 'Collect Payment Balance'), paymentLimiter, paymentRecordController.settleStudentBalance);
 
 // Admin-only operations
