@@ -1,11 +1,7 @@
 // Assessment completed email.
 //
-// Emitted when a student submits an assessment, addressed to the people
-// responsible for it: the assessment's own tutor (who created it) and the
-// provider who onboarded the student (`User.registeredBy`, set by the
-// admissions flow), when those are two different accounts. Distinct from
-// assessmentScoredEmail.js, which goes the other way — to the student, once a
-// provider has graded the submission.
+// Emitted when a student submits an assessment, addressed to its owner. The
+// scored email is separate and goes to the student.
 //
 // One mail per recipient rather than a single message with everyone in `To:`:
 // the recipients are separate businesses and should not see each other's
@@ -82,7 +78,7 @@ async function sendAssessmentCompletedEmail({ assessment, student, recipients })
     targets.map(async (recipient) => {
       const data = {
         subject: `${studentName} completed ${assessmentTitle}`,
-        preheader: `${studentName} has submitted ${assessmentTitle}. Review the submission and record a score.`,
+        preheader: `${studentName} has submitted ${assessmentTitle}. Review the submission in Assessments.`,
         firstName: firstNameOf(recipient.fullname),
         studentName,
         assessmentTitle,

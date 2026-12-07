@@ -2,12 +2,8 @@
 //
 // Emitted when a provider assigns an assessment to a student, so the student
 // has a durable record of what was assigned, any instructions that came with
-// it, and a direct link into the test. Sent from assignAssesment in
-// controllers/accessmentController.js.
-//
-// The existing Notification document is still written alongside this email;
-// nothing in the frontend renders that collection, which is why delivery is by
-// mail rather than an in-app inbox.
+// it, and a direct link into the test. The assignment flow also writes an
+// in-app notification, including for students without an email address.
 const {
   sendMail,
   renderLayout,

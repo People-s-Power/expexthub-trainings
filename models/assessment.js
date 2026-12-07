@@ -84,6 +84,9 @@ const assessmentSchema = new mongoose.Schema(
             answer: {
               type: String,
             },
+            optionIndex: {
+              type: Number,
+            },
             // Which question this answer belongs to. Answers used to be matched
             // to questions by array position, so deleting a question from the
             // middle shifted every later answer onto the wrong question in the
@@ -99,6 +102,9 @@ const assessmentSchema = new mongoose.Schema(
   }
 
 );
+
+assessmentSchema.index({ assignedStudents: 1 });
+assessmentSchema.index({ tutor: 1 });
 
 const Assessment = mongoose.model('Assessment', assessmentSchema);
 

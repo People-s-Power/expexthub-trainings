@@ -6,6 +6,9 @@ const mongoose = require("mongoose");
 const { sendAssessmentAssignedEmail } = require("../utils/emails/assessmentAssignedEmail.js");
 const { sendAssessmentScoredEmail } = require("../utils/emails/assessmentScoredEmail.js");
 const { sendAssessmentCompletedEmail } = require("../utils/emails/assessmentCompletedEmail.js");
+const { HEX_ID } = require('../utils/courseOwnership.js');
+const { findAssessmentRecipients, MAX_ASSESSMENT_RECIPIENTS } = require('../services/assessmentRecipients.js');
+const { passMarkPercent } = require('../utils/graduation.js');
 
 /**
  * Answers used to be stored as three fixed fields on every question. They now
@@ -49,79 +52,263 @@ async function sendAssessmentEmailSafely(label, send) {
   }
 }
 
+function managedAssessments(req, filter = {}) {
+  return req.assessmentAdmin ? filter : { ...filter, tutor: req.assessmentOwner._id };
+}
+
+function assessmentFields(body = {}) {
+  const { title, type, instructions, assesment } = body || {};
+  return Object.fromEntries(Object.entries({ title, type, instructions, assesment })
+    .filter(([, value]) => value !== undefined));
+}
+
+function parseStudentIds(value) {
+  if (!Array.isArray(value) || !value.every((id) => typeof id === 'string' && HEX_ID.test(id))) {
+    return { error: 'Select valid student accounts.' };
+  }
+  const ids = [...new Set(value.map((id) => id.toLowerCase()))];
+  if (ids.length > MAX_ASSESSMENT_RECIPIENTS) {
+    return { error: `Select at most ${MAX_ASSESSMENT_RECIPIENTS} students when creating an assessment.` };
+  }
+  return { ids };
+}
+
+function unavailableRecipients(res) {
+  return res.status(422).json({
+    code: 'ASSESSMENT_RECIPIENTS_UNAVAILABLE',
+    message: 'One or more selected students are no longer eligible. Refresh the student list and try again.',
+  });
+}
+
+async function emailAssessmentRecipients(students, assessment, tutor) {
+  const recipients = students.filter((student) => student.email?.trim());
+  const batchSize = 5;
+  for (let start = 0; start < recipients.length; start += batchSize) {
+    await Promise.all(recipients.slice(start, start + batchSize).map((student) =>
+      sendAssessmentEmailSafely('Assessment assigned', () => sendAssessmentAssignedEmail({ student, assessment, tutor }))
+    ));
+  }
+}
+
+async function notifyAssessmentRecipients(students, assessment, tutor) {
+  if (!students.length) return;
+  const sender = tutor.fullname || 'Your training provider';
+  try {
+    await Notification.insertMany(students.map((student) => ({
+      title: 'Assessment assigned',
+      content: `${sender} assigned you an assessment.`,
+      contentId: String(assessment._id),
+      read: false,
+      userId: student._id,
+    })), { ordered: false });
+  } catch (error) {
+    console.error('Assessment assignment notification failed:', error?.message || error);
+  }
+  void emailAssessmentRecipients(students, assessment, tutor).catch((error) => {
+    console.error('Assessment assignment emails failed:', error?.message || error);
+  });
+}
+
+async function notifyAssessmentCompletion(assessment, studentId) {
+  if (!assessment.tutor) return;
+  await sendAssessmentEmailSafely('Assessment completed', async () => {
+    const [student, tutor] = await Promise.all([
+      User.findById(studentId).select('fullname'),
+      User.findById(assessment.tutor).select('fullname email role'),
+    ]);
+    if (tutor?.email) await sendAssessmentCompletedEmail({ assessment, student, recipients: [tutor] });
+  });
+}
+
+function validationMessage(data) {
+  if (typeof data.title !== 'string' || !data.title.trim()) return 'Give the assessment a title.';
+  if (!['objective', 'theory'].includes(data.type)) return 'Choose an assessment type.';
+  if (!Array.isArray(data.assesment) || !data.assesment.length) return 'Add at least one question.';
+
+  for (const [index, question] of data.assesment.entries()) {
+    const label = `Question ${index + 1}`;
+    if (typeof question?.question !== 'string' || !question.question.trim()) return `${label} is empty.`;
+    if (data.type !== 'objective') continue;
+    const { options, correctAnswerIndex } = normalizeQuestion(question);
+    if (options.filter((option) => option.trim()).length < 2) return `${label} needs at least two answer options.`;
+    if (!Number.isInteger(correctAnswerIndex) || !options[correctAnswerIndex]?.trim()) {
+      return `${label} needs a valid correct answer.`;
+    }
+  }
+  return null;
+}
+
+function assessmentSummary(assessment) {
+  return {
+    _id: assessment._id,
+    title: assessment.title,
+    image: assessment.image,
+    type: assessment.type,
+    questionCount: assessment.assesment?.length || 0,
+  };
+}
+
+const actorId = (req) => String(req.user?.id || req.user?._id || '').toLowerCase();
+const studentAssignment = (req) => ({ _id: req.params.id, assignedStudents: actorId(req) });
+const responseFor = (assessment, studentId) => assessment?.responses?.find((entry) =>
+  String(entry?.student) === String(studentId)
+);
+const passedAssessment = (score, total) => Number.isFinite(score) && total > 0
+  && (score / total) * 100 + 1e-9 >= passMarkPercent();
+const notFound = (res) => res.status(404).json({ message: 'Assessment not found.' });
+const alreadySubmitted = (res) => res.status(409).json({
+  code: 'ASSESSMENT_ALREADY_SUBMITTED',
+  message: 'You have already submitted this assessment.',
+});
+const assessmentChanged = (res) => res.status(409).json({
+  code: 'ASSESSMENT_CHANGED',
+  message: 'This assessment has changed. Reload the questions before submitting again.',
+});
+
+function gradeSubmission(assessment, answers) {
+  const questions = assessment.assesment || [];
+  if (!Array.isArray(answers) || !questions.length || answers.length !== questions.length) {
+    return { error: 'Answer every question before submitting.' };
+  }
+
+  const questionIndexes = new Map(questions.map((question, index) => [String(question._id), index]));
+  const storedAnswers = new Array(questions.length);
+  let autoGrade = assessment.type === 'objective';
+  let score = 0;
+
+  for (const [position, entry] of answers.entries()) {
+    const questionId = entry?.questionId;
+    const index = questionId === undefined ? position : questionIndexes.get(String(questionId).toLowerCase());
+    if (index === undefined || storedAnswers[index]) return { changed: true };
+
+    const question = questions[index];
+    let answer = typeof entry === 'string' ? entry : entry?.answer;
+    let optionIndex;
+    if (assessment.type === 'objective') {
+      const { options, correctAnswerIndex } = normalizeQuestion(question);
+      optionIndex = entry?.optionIndex ?? options.indexOf(answer);
+      if (!Number.isInteger(optionIndex) || !options[optionIndex]?.trim() || options[optionIndex] !== answer) {
+        return { changed: true };
+      }
+      if (!Number.isInteger(correctAnswerIndex) || !options[correctAnswerIndex]?.trim()) autoGrade = false;
+      if (entry?.optionIndex == null && options.lastIndexOf(answer) !== optionIndex) {
+        autoGrade = false;
+        optionIndex = undefined;
+      }
+      if (optionIndex === correctAnswerIndex) score += 1;
+    } else if (typeof answer !== 'string' || !answer.trim()) {
+      return { error: `Question ${index + 1} has not been answered yet.` };
+    }
+
+    storedAnswers[index] = { answer, questionId: question._id, optionIndex };
+  }
+
+  return { answers: storedAnswers, score: autoGrade ? score : null };
+}
+
 const assessmentControllers = {
+
+  getAssessmentRecipients: async (req, res) => {
+    try {
+      const students = await findAssessmentRecipients(req.assessmentOwner._id, req.assessmentAdmin);
+      return res.json({ students, maxRecipients: MAX_ASSESSMENT_RECIPIENTS });
+    } catch (error) {
+      console.error(error);
+      return res.status(500).json({ message: 'Unable to load eligible students.' });
+    }
+  },
 
   createAssessmentQuestions: async (req, res) => {
     try {
-      const { image, ...assessmentData } = req.body;
-      if (image) {
-        assessmentData.image = await upload(image);
-      }
+      const { image, assignedStudents = [] } = req.body || {};
+      const data = assessmentFields(req.body);
+      const problem = validationMessage(data);
+      if (problem) return res.status(400).json({ message: problem });
 
-      const assessment = await Assessment.create(assessmentData);
-      return res.status(200).json({ message: 'Assessment data saved successfully', assessments: assessment });
+      const { error, ids } = parseStudentIds(assignedStudents);
+      if (error) return res.status(400).json({ message: error });
+      const tutor = req.assessmentOwner;
+      const students = ids.length ? await findAssessmentRecipients(tutor._id, req.assessmentAdmin, ids) : [];
+      if (students.length !== ids.length) return unavailableRecipients(res);
+
+      const assessment = new Assessment({ ...data, title: data.title.trim(), tutor: tutor._id, assignedStudents: ids });
+      await assessment.validate();
+      if (image) {
+        assessment.image = await upload(image);
+      }
+      await assessment.save();
+      await notifyAssessmentRecipients(students, assessment, tutor);
+      return res.status(200).json({
+        message: 'Assessment data saved successfully',
+        assessments: normalizeAssessment(assessment),
+        assignedCount: ids.length,
+      });
     } catch (error) {
+      if (error.name === 'ValidationError') return res.status(400).json({ message: 'Check the assessment details and questions.' });
       console.error(error);
       return res.status(500).json({ message: 'Unexpected error during assessment processing' });
     }
   },
 
-  //Get route to fetch questions
   getAssessmentQuestions: async (req, res) => {
     try {
-      const assessmentQuestions = await Assessment.find();
-
-      return res.status(200).json({ assessmentQuestions: assessmentQuestions.map(normalizeAssessment) });
+      const assessments = await Assessment.find(managedAssessments(req))
+        .select('title image type assesment._id assignedStudents').lean();
+      return res.json({ assessmentQuestions: assessments.map((assessment) => ({
+        ...assessmentSummary(assessment),
+        assignedCount: new Set((assessment.assignedStudents || []).map(String)).size,
+      })) });
     } catch (error) {
       console.error(error);
-      return res.status(500).json({ message: 'Unexpected error during assessment questions retrieval' });
+      return res.status(500).json({ message: 'Unable to load assessments.' });
     }
   },
 
   getSingleAssesment: async (req, res) => {
     try {
-      const id = req.params.id
-
-      const myAssesment = await Assessment.find({ _id: id }).populate({ path: 'responses.student', select: "profilePicture fullname _id" }).lean()
-
-      return res.status(200).json({ message: 'Assesment retrieved successfully', myAssesment: myAssesment.map(normalizeAssessment) });
-
+      const assessment = await Assessment.findOne(managedAssessments(req, { _id: req.params.id }))
+        .populate({ path: 'responses.student', select: 'profilePicture fullname' }).lean();
+      if (!assessment) return notFound(res);
+      return res.json({ myAssesment: [normalizeAssessment(assessment)] });
     } catch (error) {
       console.error(error);
-      return res.status(500).json(error);
+      return res.status(500).json({ message: 'Unable to load the assessment.' });
     }
   },
 
-  /**
-   * The calling student's own result for one assessment.
-   *
-   * getSingleAssesment returns every student's response and the assessment routes
-   * carry no auth, so pointing the student-facing result page at it would hand
-   * each student their classmates' scores. This endpoint is authenticated and
-   * returns only the caller's own response.
-   */
+  getEditableAssessment: async (req, res) => {
+    try {
+      const assessment = await Assessment.findOne(managedAssessments(req, { _id: req.params.id }))
+        .select('title image type instructions assesment responses._id').lean();
+      if (!assessment) return notFound(res);
+      const { responses, ...content } = assessment;
+      return res.json({ ...normalizeAssessment(content), responseCount: responses?.length || 0 });
+    } catch (error) {
+      console.error(error);
+      return res.status(500).json({ message: 'Unable to load the assessment.' });
+    }
+  },
+
   getMyResult: async (req, res) => {
     try {
       const { assessmentId } = req.params;
-      const studentId = req.user?.id || req.user?._id;
+      const studentId = actorId(req);
 
       if (!mongoose.Types.ObjectId.isValid(assessmentId)) {
         return res.status(400).json({ message: "Invalid assessment ID." });
       }
 
-      const assessment = await Assessment.findById(assessmentId);
-      if (!assessment) {
-        return res.status(404).json({ message: "Assessment not found." });
-      }
+      const assessment = await Assessment.findOne({ _id: assessmentId, assignedStudents: studentId })
+        .select('title type image assesment._id responses').lean();
+      if (!assessment) return notFound(res);
 
-      const response = assessment.responses.find(
-        (entry) => String(entry.student) === String(studentId)
-      );
+      const response = responseFor(assessment, studentId);
 
       if (!response) {
         return res.status(404).json({ message: "You have not taken this assessment." });
       }
 
+      const total = assessment.assesment?.length || 0;
       return res.status(200).json({
         message: 'Result retrieved successfully',
         result: {
@@ -129,10 +316,9 @@ const assessmentControllers = {
           title: assessment.title,
           type: assessment.type,
           image: assessment.image,
-          // Absent until a provider grades it. The result page renders that as
-          // "awaiting grading" rather than showing a misleading zero.
-          score: response.score !== undefined ? response.score : null,
-          total: Array.isArray(assessment.assesment) ? assessment.assesment.length : 0,
+          score: response.score ?? null,
+          total,
+          passed: passedAssessment(response.score, total),
           answers: response.answers || [],
         },
       });
@@ -144,195 +330,142 @@ const assessmentControllers = {
 
   getAssignedAssesment: async (req, res) => {
     try {
-      const userId = req.params.id
-
-      const myAssesment = await Assessment.find({ assignedStudents: { _id: userId } });
-
-      return res.status(200).json({ message: 'User assesment retrieved successfully', myAssesment: myAssesment.map(normalizeAssessment) });
-
+      const studentId = actorId(req);
+      if (req.params.id && req.params.id.toLowerCase() !== studentId) {
+        return res.status(403).json({ message: 'You can only view your own assessments.' });
+      }
+      const assessments = await Assessment.find({ assignedStudents: studentId })
+        .select('title image type assesment._id responses.student').lean();
+      return res.json({ myAssesment: assessments.map((assessment) => ({
+        ...assessmentSummary(assessment),
+        submitted: Boolean(responseFor(assessment, studentId)),
+      })) });
     } catch (error) {
       console.error(error);
-      return res.status(500).json(error);
+      return res.status(500).json({ message: 'Unable to load your assessments.' });
+    }
+  },
+
+  getAssessmentToTake: async (req, res) => {
+    try {
+      const assessment = await Assessment.findOne(studentAssignment(req))
+        .select('title image type instructions assesment responses.student __v').lean();
+      if (!assessment) return notFound(res);
+      if (responseFor(assessment, actorId(req))) return alreadySubmitted(res);
+
+      return res.json({ assessment: {
+        ...assessmentSummary(assessment),
+        instructions: assessment.instructions,
+        version: assessment.__v ?? 0,
+        assesment: (assessment.assesment || []).map((question) => ({
+          _id: question._id,
+          question: question.question,
+          options: normalizeQuestion(question).options,
+        })),
+      } });
+    } catch (error) {
+      console.error(error);
+      return res.status(500).json({ message: 'Unable to load the assessment.' });
     }
   },
 
   assignAssesment: async (req, res) => {
     try {
-      const id = req.params.id
+      const { ids, error } = parseStudentIds([req.body?.studentId]);
+      if (error) return res.status(400).json({ message: 'Select a valid student.' });
 
-      const { studentId, userId } = req.body
+      const [studentId] = ids;
+      const filter = managedAssessments(req, { _id: req.params.id });
+      const tutor = req.assessmentOwner;
+      const [student] = await findAssessmentRecipients(tutor._id, req.assessmentAdmin, ids);
+      if (!student) return unavailableRecipients(res);
 
-      const myAssesment = await Assessment.findById(id);
-      const user = await User.findById(userId);
-      const student = await User.findById(studentId);
-
-      if (!myAssesment) {
-        return res.status(404).json({ message: 'Assessment not found' });
-      }
-      if (!student) {
-        return res.status(404).json({ message: 'Student not found' });
-      }
-
-      // Assigning the same assessment twice used to push a duplicate id and
-      // would now also send a second email. Treat it as the no-op it is.
-      const alreadyAssigned = (myAssesment.assignedStudents || []).some(
-        (assigned) => String(assigned) === String(studentId)
-      );
-      if (alreadyAssigned) {
-        return res.status(200).json({
-          message: 'This assessment has already been assigned to this student',
-          myAssesment,
-        });
+      const assessment = await Assessment.findOneAndUpdate(
+        { ...filter, assignedStudents: { $ne: studentId } },
+        { $addToSet: { assignedStudents: studentId } },
+        { new: true, projection: 'title type instructions assesment._id' },
+      ).lean();
+      if (!assessment) {
+        if (!await Assessment.exists(filter)) return notFound(res);
+        return res.json({ message: 'This assessment is already assigned to this student.' });
       }
 
-      myAssesment.assignedStudents.push(studentId);
-
-      await myAssesment.save();
-      await Notification.create({
-        title: "Assesmet assigned",
-        content: `${user.fullname} sent you an Assessment`,
-        contentId: myAssesment.id,
-        userId: studentId,
-      });
-
-      // The assignment itself is already saved; a mail failure must not undo it.
-      await sendAssessmentEmailSafely('Assessment assigned', () =>
-        sendAssessmentAssignedEmail({
-          student,
-          assessment: myAssesment,
-          tutor: user,
-        })
-      );
-
-      return res.status(200).json({ message: 'User assesment Assigned successfully', myAssesment });
-
+      await notifyAssessmentRecipients([student], assessment, tutor);
+      return res.json({ message: 'Assessment assigned successfully.' });
     } catch (error) {
       console.error(error);
-      return res.status(500).json(error);
+      return res.status(500).json({ message: 'Unable to assign this assessment.' });
     }
   },
 
   editAssesment: async (req, res) => {
     try {
-      // findByIdAndUpdate rather than updateOne: updateOne ignores `new` (so the
-      // old code returned a write result, not the assessment) and skips
-      // subdocument validators, which is what enforces that the correct answer
-      // index points at one of the question's options.
-      const assesment = await Assessment.findByIdAndUpdate(
-        req.params.id,
-        { $set: req.body },
-        { new: true, runValidators: true }
-      )
-      if (!assesment) {
-        return res.status(404).json({ message: 'Assessment not found' });
-      }
-      return res.json(normalizeAssessment(assesment));
+      const data = assessmentFields(req.body);
+      if (!Object.keys(data).length) return res.status(400).json({ message: 'No assessment changes provided.' });
+      const assessment = await Assessment.findOneAndUpdate(
+        managedAssessments(req, { _id: req.params.id }),
+        { $set: data, $inc: { __v: 1 } },
+        { new: true, runValidators: true, projection: 'title image type instructions assesment' },
+      ).lean();
+      if (!assessment) return notFound(res);
+      return res.json(normalizeAssessment(assessment));
     } catch (error) {
+      if (error.name === 'ValidationError') return res.status(400).json({ message: 'Check the assessment details and questions.' });
       console.error(error);
-      res.status(400).json(error);
+      return res.status(500).json({ message: 'Unable to update the assessment.' });
     }
   },
 
   deleteAssesment: async (req, res) => {
     try {
-      const assesment = await Assessment.deleteOne({
-        _id: req.params.id
-      })
-      res.json(assesment);
+      const result = await Assessment.deleteOne(managedAssessments(req, { _id: req.params.id }));
+      if (!result.deletedCount) return notFound(res);
+      return res.json(result);
     } catch (error) {
       console.error(error);
-      res.status(400).json(error);
+      return res.status(500).json({ message: 'Unable to delete the assessment.' });
     }
   },
 
   submitAssessment: async (req, res) => {
     try {
-      const { id } = req.params; // Assessment ID
-      const { studentId, answers } = req.body; // Student's ID and their answers
-
-      if (!mongoose.Types.ObjectId.isValid(id)) {
-        return res.status(400).json({ message: "Invalid assessment ID." });
+      const studentId = actorId(req);
+      const filter = studentAssignment(req);
+      const assessment = await Assessment.findOne(filter).lean();
+      if (!assessment) return notFound(res);
+      if (responseFor(assessment, studentId)) return alreadySubmitted(res);
+      if (req.body?.version !== undefined && req.body.version !== (assessment.__v ?? 0)) {
+        return assessmentChanged(res);
       }
 
-      const assessment = await Assessment.findById(id);
+      const submission = gradeSubmission(assessment, req.body?.answers);
+      if (submission.changed) return assessmentChanged(res);
+      if (submission.error) return res.status(400).json({ message: submission.error });
 
-      if (!assessment) {
-        return res.status(404).json({ message: "Assessment not found." });
+      const { modifiedCount } = await Assessment.updateOne({
+        ...filter,
+        __v: assessment.__v ?? { $exists: false },
+        responses: { $not: { $elemMatch: { student: studentId } } },
+      }, {
+        $push: { responses: {
+          student: studentId,
+          answers: submission.answers,
+          ...(submission.score !== null ? { score: submission.score } : {}),
+        } },
+      }, { runValidators: true });
+
+      if (!modifiedCount) {
+        const latest = await Assessment.findOne(filter).select('responses.student').lean();
+        if (!latest) return notFound(res);
+        return responseFor(latest, studentId) ? alreadySubmitted(res) : assessmentChanged(res);
       }
 
-      // Check if the student has already submitted
-      const existingResponse = assessment.responses.find(
-        (response) => response.student.toString() === studentId
-      );
-
-      if (existingResponse) {
-        return res
-          .status(400)
-          .json({ message: "You have already submitted this assessment." });
-      }
-
-      // Add the student's response to the responses array.
-      // Each answer carries the id of the question it belongs to, so scoring can
-      // still line answers up with questions after a question is deleted from
-      // the middle of the assessment. Older clients sent bare strings; keep
-      // those working by storing them as answer-only entries.
-      const storedAnswers = (Array.isArray(answers) ? answers : []).map((entry) => {
-        if (entry === null || entry === undefined) return { answer: '' };
-        if (typeof entry === 'object') {
-          return {
-            answer: entry.answer !== undefined && entry.answer !== null ? String(entry.answer) : '',
-            questionId: mongoose.Types.ObjectId.isValid(entry.questionId)
-              ? entry.questionId
-              : undefined,
-          };
-        }
-        return { answer: String(entry) };
-      });
-
-      assessment.responses.push({
-        student: studentId,
-        answers: storedAnswers,
-      });
-
-      // Save the updated assessment
-      await assessment.save();
-
-      // The provider and the instructor are told a submission is waiting. Both
-      // are resolved from records rather than the request body so a caller
-      // cannot redirect the notification: `tutor` is whoever created the
-      // assessment, and `registeredBy` is the provider who onboarded the student
-      // (set by the admissions flow, absent for self-registered students).
-      // Resolved after the save and sent through the safe wrapper — the
-      // submission is already durable and a mail failure must not undo it.
-      try {
-        const student = await User.findById(studentId).select("fullname email registeredBy");
-
-        const [tutor, provider] = await Promise.all([
-          assessment.tutor
-            ? User.findById(assessment.tutor).select("fullname email role")
-            : null,
-          student?.registeredBy
-            ? User.findById(student.registeredBy).select("fullname email role")
-            : null,
-        ]);
-
-        const recipients = [tutor, provider].filter(Boolean);
-
-        if (recipients.length) {
-          await sendAssessmentEmailSafely('Assessment completed', () =>
-            sendAssessmentCompletedEmail({
-              assessment,
-              student,
-              recipients,
-            })
-          );
-        }
-      } catch (error) {
-        console.error('Assessment completion notification failed:', error?.message || error);
-      }
+      void notifyAssessmentCompletion(assessment, studentId);
 
       return res.status(201).json({
         message: "Assessment submitted successfully.",
+        score: submission.score,
+        passed: passedAssessment(submission.score, submission.answers.length),
       });
     } catch (error) {
       console.error("Error submitting assessment:", error);
@@ -444,17 +577,20 @@ const assessmentControllers = {
 
   updateScore: async (req, res) => {
     try {
-      const { assessmentId, userId, score } = req.body;
+      const { assessmentId, userId, score } = req.body || {};
 
       // Validate input
-      if (!assessmentId || !userId || score === undefined) {
+      if (!assessmentId || !userId || !Number.isFinite(score) || score < 0) {
         return res.status(400).json({ message: "Invalid input data." });
       }
 
       // Fetch the assessment
-      const assessment = await Assessment.findById(assessmentId);
+      const assessment = await Assessment.findOne(managedAssessments(req, { _id: assessmentId }));
       if (!assessment) {
         return res.status(404).json({ message: "Assessment not found." });
+      }
+      if (score > assessment.assesment.length) {
+        return res.status(400).json({ message: 'The score cannot exceed the number of questions.' });
       }
 
       // Find the user in responses. Named `entry` rather than reusing `res`,

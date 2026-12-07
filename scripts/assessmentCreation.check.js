@@ -6,7 +6,6 @@ const Assessment = require('../models/assessment.js');
 
 const writtenAssessment = {
   title: 'Written assessment',
-  tutor: 'a'.repeat(24),
   type: 'theory',
   assesment: [{ question: 'Explain your answer.', options: [] }],
 };
@@ -16,7 +15,8 @@ async function createAssessment(body) {
     status(code) { this.statusCode = code; return this; },
     json(payload) { this.body = payload; return this; },
   };
-  await createAssessmentQuestions({ body }, response);
+  const assessmentOwner = { _id: 'a'.repeat(24), fullname: 'Tutor' };
+  await createAssessmentQuestions({ body, assessmentOwner }, response);
   return response;
 }
 
@@ -37,6 +37,8 @@ test('saves a theory assessment without uploading an omitted or empty cover', as
     const response = await createAssessment(body);
     assert.equal(response.statusCode, 200);
     assert.equal(response.body.assessments.image, undefined);
+    assert.equal(response.body.assignedCount, 0);
+    assert.deepEqual(response.body.assessments.assignedStudents, []);
   }
 
   assert.equal(upload.mock.callCount(), 0);

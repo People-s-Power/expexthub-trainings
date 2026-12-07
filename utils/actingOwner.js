@@ -95,7 +95,7 @@ async function resolveForOwner(actorId, requestedOwnerId, privilege, denialMessa
     return { ok: false, status: 401, message: 'Authentication required' };
   }
 
-  const caller = await User.findById(actorId).select('role teamMembers fullname');
+  const caller = await User.findById(actorId).select('role teamMembers fullname blocked');
   if (!caller) {
     return { ok: false, status: 401, message: 'Authentication required' };
   }
@@ -161,7 +161,7 @@ async function resolveForOwner(actorId, requestedOwnerId, privilege, denialMessa
   // next request. `premiumPlan` rides along because a delegated action — sending
   // mail, most of all — is paid for by the account it is done for, and checking
   // the member's own plan would refuse exactly the delegation the grant allows.
-  const owner = await User.findById(requested).select('role fullname premiumPlan');
+  const owner = await User.findById(requested).select('role fullname premiumPlan blocked');
   if (!owner) {
     return { ok: false, status: 404, message: 'Owner not found' };
   }
