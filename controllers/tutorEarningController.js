@@ -1,6 +1,9 @@
 const mongoose = require('mongoose');
+const Course = require('../models/courses.js');
 const TutorEarning = require('../models/tutorEarning');
+const User = require('../models/user.js');
 const { scopeIdOf } = require('../utils/actingOwner.js');
+const { authoredCourseMatch } = require('../utils/courseOwnership.js');
 
 /**
  * The tutor earning ledger, as a table.
@@ -20,6 +23,8 @@ const MINOR_UNIT = 100;
 const toMajor = (minor) => Number((Number(minor || 0) / MINOR_UNIT).toFixed(2));
 
 const isObjectId = (value) => mongoose.Types.ObjectId.isValid(String(value || ''));
+const seesAllProviders = (req) => req.user?.role === 'admin' && !req.actingOwner;
+const asObjectId = (input) => ({ $convert: { input, to: 'objectId', onError: null, onNull: null } });
 
 /** Clamps a page/limit pair so a caller cannot ask for the whole collection. */
 function pagination(query, { defaultLimit = 25, maxLimit = 100 } = {}) {
@@ -58,7 +63,7 @@ function escapeRegex(value) {
  * totals would read low — the direction that looks like a quiet month.
  */
 function scopeFilter(req) {
-  if (req.user?.role === 'admin' && !req.actingOwner) return {};
+  if (seesAllProviders(req)) return {};
 
   const scope = String(scopeIdOf(req));
   const spellings = [scope];
@@ -97,8 +102,80 @@ function rowFor(row, { includeProvider }) {
   };
 }
 
+/** Lists current assignments even when no tutor earning has been recorded. */
+exports.listAssignments = async (req, res) => {
+  try {
+    const { page, limit, skip } = pagination(req.query);
+    const includeProvider = seesAllProviders(req);
+    const courseScope = includeProvider ? {} : authoredCourseMatch(scopeIdOf(req));
+
+    const [result] = await Course.aggregate([
+      { $match: { ...courseScope, 'assignedTutors.0': { $exists: true } } },
+      { $project: { title: 1, assignedTutors: 1, ...(includeProvider && { instructorId: 1 }) } },
+      { $unwind: '$assignedTutors' },
+      // Normalize legacy string ids before grouping or looking up tutor names.
+      { $set: { tutorId: asObjectId({ $ifNull: ['$assignedTutors._id', '$assignedTutors'] }) } },
+      { $match: { tutorId: { $ne: null } } },
+      {
+        $group: {
+          _id: '$tutorId',
+          courses: {
+            $addToSet: {
+              id: '$_id',
+              title: { $ifNull: ['$title', null] },
+              ...(includeProvider && { providerId: asObjectId('$instructorId') }),
+            },
+          },
+        },
+      },
+      {
+        $lookup: {
+          from: User.collection.name,
+          localField: '_id',
+          foreignField: '_id',
+          pipeline: [{ $project: { fullname: 1 } }],
+          as: 'tutor',
+        },
+      },
+      { $project: { courses: 1, fullname: { $ifNull: [{ $first: '$tutor.fullname' }, null] } } },
+      {
+        $facet: {
+          records: [{ $sort: { fullname: 1, _id: 1 } }, { $skip: skip }, { $limit: limit }],
+          count: [{ $count: 'total' }],
+        },
+      },
+    ]);
+
+    const rows = result?.records || [];
+    const providerIds = includeProvider
+      ? [...new Set(rows.flatMap((row) => row.courses.map((course) => course.providerId)).filter(Boolean).map(String))]
+      : [];
+    const providers = providerIds.length
+      ? await User.find({ _id: { $in: providerIds } }).select('fullname').lean()
+      : [];
+    const providerById = new Map(providers.map(({ _id, fullname }) => [String(_id), { id: _id, fullname }]));
+
+    const records = rows.map((row) => ({
+      id: row._id,
+      fullname: row.fullname,
+      courses: row.courses
+        .sort((a, b) => (a.title || '').localeCompare(b.title || '') || String(a.id).localeCompare(String(b.id)))
+        .map(({ id, title, providerId }) => ({
+          id,
+          title,
+          ...(includeProvider && { provider: providerById.get(String(providerId)) || null }),
+        })),
+    }));
+
+    return res.json(paged(records, result?.count?.[0]?.total || 0, { page, limit }));
+  } catch (error) {
+    console.error('Tutor assignment list failed:', error);
+    return res.status(500).json({ message: 'Could not load assigned instructors' });
+  }
+};
+
 /**
- * The My Instructors table.
+ * The My Instructors earnings table.
  *
  * Mounted twice — once for a provider, once for a platform admin. A delegated
  * member in either workspace is authorised and scoped before this handler.
@@ -133,7 +210,7 @@ exports.listInstructors = async (req, res) => {
       TutorEarning.countDocuments(filter),
     ]);
 
-    const includeProvider = req.user?.role === 'admin' && !req.actingOwner;
+    const includeProvider = seesAllProviders(req);
 
     return res.json(paged(rows.map((row) => rowFor(row, { includeProvider })), total, { page, limit }));
   } catch (error) {

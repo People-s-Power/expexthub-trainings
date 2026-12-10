@@ -9,7 +9,7 @@ const { generalLimiter } = require('../middlewares/rateLimiter.js');
 const { ACCESS_GRANTS } = require('../utils/accessPrivileges.js');
 
 /**
- * The tutor earning ledger.
+ * The instructor roster and tutor earning ledger.
  *
  * Its own router rather than a corner of `/affiliate`, because the two programmes
  * are separate: an affiliate's commission is funded by the platform out of its
@@ -27,6 +27,14 @@ const { ACCESS_GRANTS } = require('../utils/accessPrivileges.js');
 // an accepted legacy alias. A granted member reaches the provider they are
 // acting for, which is exactly what `scopeIdOf(req)` resolves in the controller.
 // -----------------------------------------------------------------------------
+
+tutorEarningRouter.get(
+  '/assignments',
+  authenticate,
+  tutorSurface(TUTOR_ROLES, ACCESS_GRANTS.instructors),
+  generalLimiter,
+  tutorEarning.listAssignments
+);
 
 tutorEarningRouter.get(
   '/instructors',
@@ -48,6 +56,14 @@ tutorEarningRouter.get(
 // Admin routes. A signed-in platform admin remains unscoped; an acting team
 // member is admitted only by My Instructors access and stays provider-scoped.
 // -----------------------------------------------------------------------------
+
+tutorEarningRouter.get(
+  '/admin/assignments',
+  authenticate,
+  tutorSurface(['admin'], ACCESS_GRANTS.instructors),
+  generalLimiter,
+  tutorEarning.listAssignments
+);
 
 tutorEarningRouter.get(
   '/admin/instructors',
