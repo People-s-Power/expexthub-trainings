@@ -31,6 +31,8 @@ router.post('/register/sync', authControllers.sync);
 router.post('/login', authControllers.login);
 router.post('/login-with-token', authControllers.loginWithToken);
 router.get("/google", authControllers.loginWithGoogle)
+// Signed-in users get a short-lived token to link Google to their own account.
+router.post("/google/link-intent", authenticate, generalLimiter, authControllers.googleLinkIntent)
 router.get("/google/callback", authControllers.googleCallback)
 
 // Signup-time verification: no session exists yet, so these are public but
