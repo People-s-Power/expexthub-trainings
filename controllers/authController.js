@@ -18,6 +18,7 @@ const { nextAffiliateId, generateUniqueAffiliateCode } = require("../utils/affil
 const { affiliateStatus } = require("../utils/affiliateStatus.js");
 const { default: axios } = require("axios");
 const jwt = require('jsonwebtoken');
+const { issueLinkToken, readLinkToken, signState, readState, safeRedirectTarget } = require("../utils/googleOAuthState.js");
 const { logger } = require("handlebars");
 
 
@@ -40,14 +41,8 @@ passport.use(
     },
     async (req, accessToken, refreshToken, profile, done) => {
       try {
-        let decodedState = {};
-        if (req.query.state) {
-          try {
-            decodedState = JSON.parse(Buffer.from(req.query.state, "base64").toString("utf8"));
-          } catch (e) {
-            decodedState = {};
-          }
-        }
+        // Signed by loginWithGoogle; a forged or unsigned state is ignored, so it can never link.
+        const decodedState = readState(req.query.state);
         // Normalize the requested role through the same mapping the form uses,
         // so a Google signup can never store an off-list role (which would then
         // fail role-gated routes). Defaults to "student".
@@ -58,7 +53,6 @@ passport.use(
         if (!email) return done(new Error("No email from Google"), null);
 
         let user = await User.findOne({ googleId: profile.id });
-        console.log(link);
 
         // 🟡 If linking, find by session user (local user linking Google)
         if (link) {
@@ -631,10 +625,31 @@ const authControllers = {
       return res.status(500).json({ message: "Unexpected error during sync" });
     }
   },
+  /**
+   * Issue a short-lived token that lets the signed-in user link a Google account
+   * to THEIR OWN record. The id comes from the verified session, never from the
+   * request, which is what closes the "link anyone's account by id" hole.
+   */
+  googleLinkIntent: (req, res) => {
+    const id = req.user?.id || req.user?._id;
+    if (!id) return res.status(401).json({ message: "Authentication required" });
+    return res.status(200).json({ linkToken: issueLinkToken(id) });
+  },
+
   loginWithGoogle: (req, res, next) => {
-    const redirectUrl = req.query.redirectUrl || "/";
+    const redirectUrl = safeRedirectTarget(req.query.redirectUrl || "/");
     const role = req.query.role || "student";
-    const link = req.query.link || false;
+
+    // Linking only with a token from /auth/google/link-intent. A bare
+    // `link=<userId>` (the old, unauthenticated form) is refused.
+    let link = false;
+    if (req.query.linkToken || req.query.link) {
+      link = readLinkToken(req.query.linkToken);
+      if (!link) {
+        const msg = "Your Google connection request expired or was invalid. Please refresh the page and try connecting Google again.";
+        return res.redirect(`${process.env.TRAINING_URL}/auth/login?error=${encodeURIComponent(msg)}`);
+      }
+    }
 
     const stateObj = {
       redirectUrl,
@@ -642,7 +657,7 @@ const authControllers = {
       link,
     };
 
-    const stateString = Buffer.from(JSON.stringify(stateObj)).toString("base64");
+    const stateString = signState(stateObj);
 
     passport.authenticate("google", {
       accessType: "offline",
@@ -668,15 +683,9 @@ const authControllers = {
 
       try {
         // Decode the state from the request
-        let decodedState = {};
-        if (req.query.state) {
-          try {
-            decodedState = JSON.parse(Buffer.from(req.query.state, "base64").toString("utf-8"));
-          } catch (e) {
-            decodedState = {};
-          }
-        }
-        const { redirectUrl, link } = decodedState;
+        const decodedState = readState(req.query.state);
+        const redirectUrl = safeRedirectTarget(decodedState.redirectUrl || "/");
+        const { link } = decodedState;
 
         const payload = {
           user: {

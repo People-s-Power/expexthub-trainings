@@ -8,13 +8,53 @@ const Notification = require("../models/notifications.js");
 const { sendEmailReminder } = require("../utils/sendEmailReminder.js");
 const dayjs = require("dayjs");
 const { createGoogleMeet } = require("../utils/createGoogleMeeting.js");
-const { resolveForOwner } = require("../utils/actingOwner.js");
+const { resolveForOwner, scopeIdOf } = require("../utils/actingOwner.js");
+const { TUTOR_ROLES } = require("../utils/roles.js");
+
+/**
+ * Whether the caller may manage this event: an admin, the event's author, or an
+ * accepted member of the author's team holding `privilege` (same rule as courses).
+ * `caller` is the stored user for scopeIdOf(req), so an acting team member is
+ * resolved to the provider they work for by the tutorSurface middleware.
+ */
+function canManageEvent(event, caller, privilege) {
+  if (!event || !caller) return false;
+  if (caller.role === 'admin') return true;
+  if (String(event.authorId) === String(caller._id)) return true;
+  if (!Array.isArray(caller.teamMembers)) return false;
+  return caller.teamMembers.some(
+    (entry) =>
+      String(entry.ownerId) === String(event.authorId) &&
+      entry.status === 'accepted' &&
+      Array.isArray(entry.privileges) &&
+      entry.privileges.some((p) => p.value === privilege && p.checked)
+  );
+}
+
+async function loadManagedEvent(req, res, privilege) {
+  const event = await LearningEvent.findById(req.params.id);
+  if (!event) {
+    res.status(404).json({ message: 'Event not found' });
+    return null;
+  }
+  const caller = await User.findById(scopeIdOf(req));
+  if (!canManageEvent(event, caller, privilege)) {
+    res.status(403).json({ message: 'You can only manage events you own or manage' });
+    return null;
+  }
+  return event;
+}
 
 const eventsController = {
   createEvent: async (req, res) => {
     const { title, about, duration, type, startDate, endDate, startTime, endTime, category, mode, fee, strikedFee, days, videoUrl, timeframe, scholarship, meetingPassword, target, meetingType, primaryColor } = req.body;
 
     const userId = req.params.userId;
+    // The path names whose event this is; it must be the caller (or the provider
+    // they are acting for). Admins may create on behalf of others.
+    if (String(userId) !== String(scopeIdOf(req)) && req.user?.role !== 'admin') {
+      return res.status(403).json({ message: 'You can only create events for your own account' });
+    }
     // Query the user database to get the user's role
     const user = await User.findById(userId);
     // Check if the user has the necessary role to add a course
@@ -206,6 +246,11 @@ const eventsController = {
       if (!id) {
         return res.status(400).json({ message: 'User ID is required' });
       }
+      // Learners register themselves; instructors/admins may register someone else.
+      const self = String(req.user?.id || req.user?._id || '');
+      if (String(id) !== self && !TUTOR_ROLES.includes(req.user?.role)) {
+        return res.status(403).json({ message: 'You can only register yourself for an event' });
+      }
 
       const event = await LearningEvent.findById(eventId);
       const user = await User.findById(id);
@@ -288,13 +333,9 @@ const eventsController = {
     }
   },
   notifyLive: async (req, res) => {
-    const eventId = req.params.id;
     try {
-      const event = await LearningEvent.findById(eventId);
-
-      if (!event) {
-        return res.status(404).json({ message: 'Event not found' });
-      }
+      const event = await loadManagedEvent(req, res, 'Create Event');
+      if (!event) return;
 
       event.enrolledStudents.map(async userId => {
         await Notification.create({
@@ -312,14 +353,11 @@ const eventsController = {
   },
 
   getEnrolledStudents: async (req, res) => {
-    const courseId = req.params.courseId;
-
     try {
-      const course = await Event.findById(courseId);
-
-      if (!course) {
-        return res.status(404).json({ message: 'Course not found' });
-      }
+      // Participant contact details: only for the event's owner/team/admin.
+      req.params.id = req.params.courseId;
+      const course = await loadManagedEvent(req, res, 'Create Event');
+      if (!course) return;
 
       // Fetch details of enrolled students
       const enrolledStudents = await User.find({ _id: { $in: course.enrolledStudents } });
@@ -385,11 +423,15 @@ const eventsController = {
 
   editEvent: async (req, res) => {
     try {
-
+      const existing = await loadManagedEvent(req, res, 'Create Event');
+      if (!existing) return;
+      // Ownership and identity fields are not editable here: changing them would
+      // hand the event (and its participants) to another account.
+      const { _id, authorId, author, enrolledStudents, calendarEventId, meetingId, meetingPassword, zakToken, ...updates } = req.body || {};
       const event = await LearningEvent.updateOne({
         _id: req.params.id
       }, {
-        ...req.body
+        ...updates
       }, {
         new: true
       })
@@ -402,6 +444,8 @@ const eventsController = {
 
   deleteEvent: async (req, res) => {
     try {
+      const existing = await loadManagedEvent(req, res, 'Delete Event');
+      if (!existing) return;
       const event = await LearningEvent.deleteOne({
         _id: req.params.id
       })
