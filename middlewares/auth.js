@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const { normalizeClaims, resolveClaims } = require('../utils/ssoToken');
 
 /**
  * Verifies the bearer token and attaches the decoded payload to req.user.
@@ -27,8 +28,16 @@ const authenticate = (req, res, next) => {
                 code: expired ? 'TOKEN_EXPIRED' : 'TOKEN_INVALID',
             });
         }
-        req.user = user;
-        next();
+        // Accept `sub` as the user id (CRM tokens). A token without a usable
+        // role (an older CRM token) gets its role from this app's user record.
+        if (!normalizeClaims(user)) {
+            req.user = user;
+            return next();
+        }
+        resolveClaims(user).catch(() => user).then((claims) => {
+            req.user = claims;
+            try { next(); } catch (error) { next(error); }
+        });
     });
 };
 
