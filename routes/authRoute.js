@@ -26,7 +26,9 @@ router.get("/", (req, res) => {
 
 router.get("/logout", authControllers.logout); // TODO: use less
 router.post('/register', authControllers.register);
-router.post('/register/sync', authControllers.sync);
+// Security: /register/sync was unauthenticated and let anyone overwrite any
+// user's password and role by email. Nothing calls it any more, so it is retired.
+router.post('/register/sync', (req, res) => res.status(410).json({ message: 'This endpoint has been retired.' }));
 
 router.post('/login', authControllers.login);
 router.post('/login-with-token', authControllers.loginWithToken);
