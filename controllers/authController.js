@@ -19,6 +19,7 @@ const { affiliateStatus } = require("../utils/affiliateStatus.js");
 const { default: axios } = require("axios");
 const jwt = require('jsonwebtoken');
 const { issueLinkToken, readLinkToken, signState, readState, safeRedirectTarget } = require("../utils/googleOAuthState.js");
+const { signSession, findUserForToken, isAccountRefused } = require("../utils/ssoToken.js");
 const { logger } = require("handlebars");
 
 
@@ -248,13 +249,14 @@ async function consumeVerificationCode(user, submittedCode) {
 }
 
 function issueAccessToken(user) {
-  return jwt.sign({
+  return signSession({
+    sub: String(user._id),
     fullName: user.fullname,
     id: user._id,
     email: user.email,
     role: user.role,
     emailVerification: user.isVerified,
-  }, process.env.JWT_SECRET, { expiresIn: '24h' });
+  });
 }
 
 /**
@@ -751,6 +753,7 @@ const authControllers = {
 
       // generate jwt
       const payload = {
+        sub: String(user._id),
         fullName: user.fullname,
         id: user._id,
         email: user.email,
@@ -758,9 +761,7 @@ const authControllers = {
         emailVerification: user.isVerified,
         profilePicture: user.profilePicture,
       };
-      const accessToken = jwt.sign(payload, process.env.JWT_SECRET, {
-        expiresIn: "24h",
-      });
+      const accessToken = signSession(payload);
 
       res.status(200).json({
         message: "Successfully logged in",
@@ -807,24 +808,35 @@ const authControllers = {
       if (err) {
         return res.sendStatus(403); // Forbidden
       }
-      const theUser = await User.findOne({ email: user.email.toLowerCase() });
-      if (!theUser) {
-        return res.sendStatus(403);
+      try {
+        // By id/sub first, else by email (case-insensitive).
+        const theUser = await findUserForToken(User, user);
+        if (!theUser) {
+          return res.sendStatus(403);
+        }
+        if (isAccountRefused(theUser)) {
+          return res.status(403).json({ message: "This account cannot sign in." });
+        }
+        return res.status(201).json({
+          message: "Successfully logged in",
+          // A fresh Trainings token (never the incoming one, which may be a
+          // CRM token without this app's id/role claims).
+          accessToken: issueAccessToken(theUser),
+          user: {
+            fullName: theUser.fullname,
+            id: theUser._id,
+            email: theUser.email,
+            role: theUser.role,
+            emailVerification: theUser.isVerified,
+            assignedCourse: theUser.assignedCourse,
+            profilePicture: theUser.image,
+            otherCourse: user.otherCourse,
+          },
+        });
+      } catch (error) {
+        console.error("Login with token error:", error);
+        return res.status(500).json({ message: "Unexpected error during login" });
       }
-      return res.status(201).json({
-        message: "Successfully logged in",
-        accessToken,
-        user: {
-          fullName: theUser.fullname,
-          id: theUser._id,
-          email: theUser.email,
-          role: theUser.role,
-          emailVerification: theUser.isVerified,
-          assignedCourse: theUser.assignedCourse,
-          profilePicture: theUser.image,
-          otherCourse: user.otherCourse,
-        },
-      });
     });
 
   },
