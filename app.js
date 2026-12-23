@@ -28,6 +28,7 @@ const workspaceRouter = require("./routes/workspaceRoute.js");
 const affiliateRouter = require("./routes/affiliateRoute.js");
 const tutorEarningRouter = require("./routes/tutorEarningRoute.js");
 const settingsRouter = require("./routes/settingsRoute.js");
+const pushRouter = require("./routes/push.js");
 
 const Chat = require("./models/chat");
 const User = require("./models/user");
@@ -172,6 +173,9 @@ app.use("/partner", affiliateRouter);
 // platform's settings, and /affiliate/settings already belongs to the training
 // provider's commission configuration.
 app.use("/settings", settingsRouter);
+
+// Phone push notifications for the installed app (config, subscribe, unsubscribe, test).
+app.use("/push", pushRouter);
 
 app.get("/health", (req, res) => {
   const states = ["disconnected", "connected", "connecting", "disconnecting"];
